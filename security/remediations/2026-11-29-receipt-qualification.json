@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "kind": "reader-qualification-fixture-repair",
+  "requires_human": true,
+  "reason": "The translation receipt fixture combined 4096 devices, a two-second accept delay and 8.5 seconds of artificial processing inside real helper/client deadlines. Race-instrumented JSON decoding under CPU contention exhausted the remaining budget, so the helper correctly failed closed but the success fixture reported a regression.",
+  "failed_release": "https://github.com/Lanrith/router-policy-agent/actions/runs/46253855559",
+  "failed_jobs": [141318112257, 141318112267],
+  "reproduction": "The unchanged test passed without contention and reproduced the same submission_failed outcome at 17.07 seconds with the test and two bounded CPU workers sharing one core.",
+  "changes": [
+    "Keep the original collection, accept and processing delays with a small real authenticated socket payload.",
+    "Exercise all 4096 devices separately under the unchanged ten-second helper and twelve-second submission limits.",
+    "Include the underlying submission error and elapsed submission time in failure diagnostics."
+  ],
+  "validation": "Run the repaired real-socket fixture under the same bounded CPU contention, then reader and IPC race tests. Existing deterministic tests retain exact collection/submission deadline and cancellation coverage. Full hosted CI must pass before review.",
+  "production_changes": false,
+  "approval": "Independent current-head owner approval after successful hosted CI. This record grants no approval."
+}
