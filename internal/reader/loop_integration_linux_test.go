@@ -19,14 +19,19 @@ import (
 // Exercise both deployed request limits over a real authenticated Unix socket.
 // Collection latency and backend work are controlled independently. Delaying
 // accept consumes the client's delivery allowance before the helper starts.
+// Keep the maximum payload separate from the near-limit synthetic delay: JSON
+// decoding also consumes the helper deadline, especially under the race detector.
 func TestReaderReceivesDelayedHelperReceipt(t *testing.T) {
 	for _, test := range []struct {
 		name                                        string
 		devices                                     int
 		collection, queue, processing, requestLimit time.Duration
 	}{
-		{"ordinary", 64, 7 * time.Second, 0, 4 * time.Second, 5 * time.Second},
-		{"translation", 4096, 5 * time.Second, 2 * time.Second, 8500 * time.Millisecond, 10 * time.Second},
+		{name: "ordinary", devices: 64, collection: 7 * time.Second,
+			processing: 4 * time.Second, requestLimit: 5 * time.Second},
+		{name: "translation", devices: 64, collection: 5 * time.Second, queue: 2 * time.Second,
+			processing: 8500 * time.Millisecond, requestLimit: 10 * time.Second},
+		{name: "maximum_translation_payload", devices: 4096, requestLimit: 10 * time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -78,6 +83,7 @@ func TestReaderReceivesDelayedHelperReceipt(t *testing.T) {
 			})
 
 			var observed, submitted time.Time
+			var submissionError error
 			collect := func(ctx context.Context) (policy.DirectorySnapshot, error) {
 				observed = time.Now()
 				snapshot := testSnapshot(observed.UTC())
@@ -93,12 +99,15 @@ func TestReaderReceivesDelayedHelperReceipt(t *testing.T) {
 			submit := func(ctx context.Context, snapshot policy.DirectorySnapshot) (ipc.Receipt, error) {
 				submitted = time.Now()
 				close(handoff)
-				return ipc.Submit(ctx, ipc.ClientOptions{Socket: socket, ServerUID: uid, Timeout: ipc.MaximumSubmissionTimeout}, snapshot)
+				receipt, err := ipc.Submit(ctx, ipc.ClientOptions{Socket: socket, ServerUID: uid, Timeout: ipc.MaximumSubmissionTimeout}, snapshot)
+				submissionError = err
+				return receipt, err
 			}
 			outcome, err := runCycle(ctx, collect, submit)
 			received := time.Now()
 			if err != nil || outcome.Outcome != "applied" || outcome.GrantCount != 2 {
-				t.Fatalf("delayed helper receipt: %#v, %v", outcome, err)
+				t.Fatalf("delayed helper receipt: %#v, cycle=%v, submission=%v, elapsed=%s",
+					outcome, err, submissionError, received.Sub(submitted))
 			}
 			result := <-committed
 			if !observed.Equal(result.observed) || result.devices != test.devices || received.Sub(submitted) > ipc.MaximumSubmissionTimeout {
