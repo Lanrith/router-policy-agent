@@ -145,9 +145,15 @@ jobs:
           go-version-file: .go-version
           cache: false
       - name: Pinned vulnerability scan
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
-          govulncheck ./...
+        run: python3 packaging/check-go-security.py --output "$RUNNER_TEMP/go-security-source.json" ./...
+      - name: Retain Go admission evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-security-source
+          path: ${{ runner.temp }}/go-security-*
+          if-no-files-found: warn
+          retention-days: 1
 
   required:
     name: Required checks
