@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func TestNotifyReadyUsesOnlyTheSupervisorSocket(t *testing.T) {
+func TestStartupNotificationsUseOnlyTheSupervisorSocket(t *testing.T) {
 	directory, err := os.MkdirTemp("", "rpa-notify-")
 	if err != nil {
 		t.Fatal(err)
@@ -31,16 +31,25 @@ func TestNotifyReadyUsesOnlyTheSupervisorSocket(t *testing.T) {
 		}
 	})
 	t.Setenv("NOTIFY_SOCKET", path)
-	if err := notifyReady(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := listener.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	data := make([]byte, 128)
-	count, _, err := listener.ReadFromUnix(data)
-	if err != nil || string(data[:count]) != "READY=1\n" {
-		t.Fatal("unexpected supervisor notification", err)
+	for _, step := range []struct {
+		send func(context.Context) error
+		want string
+	}{
+		{notifyWaitingForClock, "STATUS=Waiting for synchronized kernel time. Policy grants are disabled.\nEXTEND_TIMEOUT_USEC=200000000\n"},
+		{notifyCheckingBindings, "STATUS=Checking fresh policy bindings.\n"},
+		{notifyReady, "READY=1\nSTATUS=Policy helper ready.\n"},
+	} {
+		if err := step.send(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := listener.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		data := make([]byte, 256)
+		count, _, err := listener.ReadFromUnix(data)
+		if err != nil || string(data[:count]) != step.want {
+			t.Fatalf("unexpected supervisor notification %q: %v", data[:count], err)
+		}
 	}
 }
 

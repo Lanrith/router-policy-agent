@@ -1018,8 +1018,22 @@ the kernel's microsecond/nanosecond resolution flag; invalid fractions are not
 normalized into another second. The engine and renderer reject the invalid
 sample through their existing clock checks.
 
-An unsafe startup sample leaves grants sealed and closes both adopted
-listeners. An unsafe sample during a directory transaction rejects that
+The supervised TUN helper clears ownership, withdraws grants and restores
+deny-only classification before checking the clock. If the kernel cannot
+supply a synchronized sample, the helper remains in `activating`. Every five
+seconds it reports the reason to systemd and extends the startup timeout
+without sending `READY=1`. The request and status listeners do not serve
+requests during the wait. Use `systemctl show lanrith-policy-helper -p StatusText`
+to see the current startup phase.
+
+The first usable sample must still satisfy the durable timestamp and elapsed
+time checks. It sets the lower bound for fresh bindings and directory data.
+The bounded binding check starts then. Only a successful check permits readiness.
+Cancellation, notification errors, corrupt state and clock rollback still stop
+startup. Standalone and native helper startup retain their immediate failure
+behavior on an unavailable clock.
+
+An unsafe sample during a directory transaction rejects that
 transaction and attempts bounded sealing, retaining deny-only classification.
 Native IPv4/IPv6 packet tests exercise that request-triggered revocation through
 an actual non-root reader. Separate integration tests exercise the real

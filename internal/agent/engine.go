@@ -68,6 +68,9 @@ type Options struct {
 	Bindings func(context.Context) (binding.Snapshot, error)
 	Clock    func() time.Time
 	Firewall Enforcement
+	// WaitingForClock opts into waiting after sealing startup state. The
+	// supervisor is notified before each retry. A nil callback fails fast.
+	WaitingForClock func(context.Context) error
 }
 
 // Engine owns an immutable compiler and serializes startup, requests and stop.
@@ -166,7 +169,7 @@ func (engine *Engine) Start(ctx context.Context) error {
 	if err := engine.seal(ctx, classification); err != nil {
 		return err
 	}
-	now, err := engine.now()
+	now, err := engine.startupClock(ctx)
 	if err != nil {
 		return err
 	}

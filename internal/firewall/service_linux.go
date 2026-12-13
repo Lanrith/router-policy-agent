@@ -176,6 +176,9 @@ func (s *guardedService) serveListeners(ctx context.Context, listeners serviceLi
 		return fmt.Errorf("firewall: start helper service: %w", err)
 	}
 	if s.tun {
+		if err := notifyCheckingBindings(ctx); err != nil {
+			return fmt.Errorf("firewall: publish binding check status: %w", err)
+		}
 		if err := s.engine.InitializeBindings(ctx); err != nil {
 			return fmt.Errorf("firewall: initialize qualified bindings: %w", err)
 		}

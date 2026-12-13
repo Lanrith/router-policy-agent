@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -67,4 +68,26 @@ func (engine *Engine) now() (clockReading, error) {
 		return clockReading{}, err
 	}
 	return clockReading{utc: utc, authorization: authorization, anchor: anchor}, nil
+}
+
+// The caller holds the startup gate with permissions sealed. Only an
+// unavailable UTC sample can wait. A regressed clock still fails startup.
+func (engine *Engine) startupClock(ctx context.Context) (clockReading, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return clockReading{}, err
+		}
+		now, err := engine.now()
+		if engine.options.WaitingForClock == nil || !errors.Is(err, errClockUnavailable) {
+			return now, err
+		}
+		if err := engine.options.WaitingForClock(ctx); err != nil {
+			return clockReading{}, err
+		}
+		select {
+		case <-ctx.Done():
+			return clockReading{}, ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
