@@ -22,8 +22,9 @@ cross-UID tests exercise the configured command. Production source qualification
 helper activation and installed service packaging remain outstanding. See
 [directory collection and reader configuration](docs/directory-and-radius.md).
 
-Configured helper wiring now rejects kernel-reported unsafe synchronization
-through a read-only Linux clock query. Request-triggered clock-loss revocation
+The supervised TUN helper waits with grants sealed until a read-only Linux
+clock query reports synchronized time. Check the reason for a startup wait
+with `systemctl status lanrith-policy-helper`. Request-triggered clock-loss revocation
 has native packet tests; the actual time reference, accuracy and suspend/resume
 behavior remain unqualified. See [clock checks](docs/runtime-boundary.md#linux-synchronization-check).
 

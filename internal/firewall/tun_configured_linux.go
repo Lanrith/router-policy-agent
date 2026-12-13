@@ -109,9 +109,13 @@ func runTUNService(ctx context.Context, options configuredOptions, config helper
 		defer cancel()
 		result = errors.Join(result, r.close(cleanup))
 	}()
-	engine, err := agent.New(r.baseline, agent.Options{Mode: agent.Enforce,
+	deps := agent.Options{Mode: agent.Enforce,
 		State:    agent.Persistence{Load: r.store.Load, Save: r.store.Save, AdvanceOwnershipEpoch: r.store.AdvanceOwnershipEpoch},
-		Bindings: options.bindings, Clock: clock, Firewall: r.backend.Enforcement()})
+		Bindings: options.bindings, Clock: clock, Firewall: r.backend.Enforcement()}
+	if os.Getenv("NOTIFY_SOCKET") != "" {
+		deps.WaitingForClock = notifyWaitingForClock
+	}
+	engine, err := agent.New(r.baseline, deps)
 	if err != nil {
 		return err
 	}
