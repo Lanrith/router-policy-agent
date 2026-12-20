@@ -248,3 +248,54 @@ func TestBoundedStopHistoryKeepsVerifiedOwnersAndNeverReopensRetiredKeys(t *test
 		t.Fatal("retirement collision affected a verified owner", got)
 	}
 }
+
+func TestCheckpointTimestampRoundingAcrossPages(t *testing.T) {
+	t.Parallel()
+	var page, anchor []byte
+	for i := 0; i < journalBatchSize; i++ {
+		raw := fixtureEvent("Interim-Update", i)
+		if i == 0 {
+			raw.Status = "Start"
+			raw.SessionSeconds = ""
+		}
+		raw.EventTime = time.Unix(raw.ReceivedAt+1, 0).UTC().Format("Jan _2 2006 15:04:05 MST")
+		anchor = journalRecord(t, raw, i)
+		page = append(page, anchor...)
+	}
+	cp := newCheckpoint("rounded")
+	mono := time.Unix(1000+journalBatchSize, 0).UTC()
+	now := fixtureTime().Add(journalBatchSize * time.Second)
+	offset := now.Add(-mono.Sub(time.Unix(0, 0)))
+
+	if err := cp.advance(page, fixtureScope(), mono, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.advance(anchor, fixtureScope(), mono, false); err != nil {
+		t.Fatal(err)
+	}
+	got := cp.observe(now, offset)
+
+	want := now.Add(-time.Second)
+	if len(got.Sessions) != 1 || !got.Sessions[0].ObservedAt.Equal(want) || !got.Sessions[0].ValidUntil.Equal(want.Add(Freshness)) {
+		t.Fatalf("rereading the page advanced or lost the observation: %+v", got)
+	}
+
+	stop := fixtureEvent("Stop", journalBatchSize)
+	stop.EventTime = strconv.FormatInt(stop.ReceivedAt+1, 10)
+	other := fixtureEvent("Start", 0)
+	other.ReceivedAt = stop.ReceivedAt
+	other.SessionIDHex = "22"
+	other.MAC = "02AABBCCDDEF"
+	other.IPv4 = "192.0.2.81"
+	next := append(slices.Clone(anchor), journalRecord(t, stop, journalBatchSize)...)
+	next = append(next, journalRecord(t, other, journalBatchSize+1)...)
+
+	if err := cp.advance(next, fixtureScope(), mono.Add(2*time.Second), false); err != nil {
+		t.Fatal(err)
+	}
+	remaining := cp.observe(now.Add(2*time.Second), offset)
+
+	if len(remaining.Sessions) != 1 || remaining.Sessions[0].AssociationID == got.Sessions[0].AssociationID {
+		t.Fatalf("rounded Stop failed to retire just the original session: %+v", remaining)
+	}
+}
