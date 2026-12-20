@@ -412,9 +412,12 @@ The installed source adapter must collect complete history, not a tail or an
 active-session list. Replay rejects incomplete lines and bounded-input limits;
 it cannot detect deliberate removal of complete entries by an untrusted caller.
 
-Start anchors each session's duration. Fresh Interim-Update observations keep
-their original event time, adjusted conservatively for accounting delay. Exact
-duplicates and rereads do not refresh it; a Stop tombstone never reopens within
+Start anchors each session's duration. The NAS event timestamp can lead the
+whole-second receiver timestamp by at most one second. It must also be within
+five seconds of the delay-adjusted receipt. Evidence uses the earlier of the
+event time and the adjusted receipt. This tolerance never extends a session
+and does not apply to local journal ordering or future local receipts. Exact
+duplicates and rereads preserve the original expiry. A Stop tombstone never reopens within
 the same boot/NAS/session identity. Missing Starts, ID reuse and conflicting
 current sessions withhold candidates. A fresh roaming overlap remains withheld
 until the old session stops or expires. Malformed or wrong-source input rejects

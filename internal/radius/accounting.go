@@ -271,7 +271,10 @@ func normalize(raw accountingEvent, scope Scope, now time.Time) (event, error) {
 	original := time.Unix(raw.ReceivedAt-int64(delay), 0).UTC() // delay < positive int64 receipt.
 	if raw.EventTime != "" && raw.DelaySeconds != "" {
 		stamp, err := eventTime(raw.EventTime)
-		if err != nil || stamp.After(time.Unix(raw.ReceivedAt, 0)) || !near(stamp, original) {
+		// The NAS and receiver report whole seconds independently. Allow one
+		// tick of disagreement without advancing the delay-adjusted receipt.
+		latest := time.Unix(raw.ReceivedAt, 0).Add(time.Second)
+		if err != nil || stamp.After(latest) || !near(stamp, original) {
 			return event{}, errors.New("radius: inconsistent event timestamp")
 		}
 		if stamp.Before(original) {
