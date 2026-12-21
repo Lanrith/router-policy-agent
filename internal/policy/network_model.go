@@ -9,6 +9,7 @@ import (
 
 	"github.com/lanrith/router-policy-agent/internal/binding"
 	"github.com/lanrith/router-policy-agent/internal/strictjson"
+	"github.com/lanrith/router-policy-agent/internal/wan"
 )
 
 // NetworkModel opts into named network geometry and an ordered router-owned
@@ -16,6 +17,7 @@ import (
 // ControllerInitiators are deliberately incompatible: partial owner rules must
 // remain in the router's ordered access program, not become whole-zone rights.
 type NetworkModel struct {
+	LiveWAN           *wan.Contract     `json:"live_wan,omitempty"`
 	SchemaVersion     int               `json:"schema_version"`
 	ManagedNetworks   []Role            `json:"managed_networks"`
 	UplinkInterface   string            `json:"uplink_interface"`
@@ -64,10 +66,11 @@ func decodeNetworkModel(data []byte) error {
 	if !exists {
 		return nil
 	}
-	if err := strictjson.Object(raw, []string{"schema_version", "managed_networks", "uplink_interface", "rules"}, []string{"core_services", "core_egress", "asymmetric_replies", "uplink_nat", "service_prefixes", "nat46_prefix"}, 2<<20); err != nil {
+	if err := strictjson.Object(raw, []string{"schema_version", "managed_networks", "uplink_interface", "rules"}, []string{"core_services", "core_egress", "asymmetric_replies", "uplink_nat", "service_prefixes", "nat46_prefix", "live_wan"}, 2<<20); err != nil {
 		return err
 	}
 	var model struct {
+		LiveWAN           json.RawMessage   `json:"live_wan"`
 		Rules             []json.RawMessage `json:"rules"`
 		CoreServices      []json.RawMessage `json:"core_services"`
 		CoreEgress        []json.RawMessage `json:"core_egress"`
@@ -76,6 +79,11 @@ func decodeNetworkModel(data []byte) error {
 	}
 	if err := json.Unmarshal(raw, &model); err != nil {
 		return err
+	}
+	if model.LiveWAN != nil {
+		if err := wan.CheckSchema(model.LiveWAN); err != nil {
+			return err
+		}
 	}
 	if err := decodeCoreServices(model.CoreServices); err != nil {
 		return err
@@ -116,7 +124,8 @@ func validateNetworkModel(b Baseline) error {
 	if m == nil {
 		return nil
 	}
-	if m.SchemaVersion != 1 || m.ManagedNetworks == nil || len(m.ManagedNetworks) > 64 ||
+	validVersion := m.SchemaVersion == 1 && m.LiveWAN == nil || m.SchemaVersion == 2 && m.LiveWAN != nil
+	if !validVersion || m.ManagedNetworks == nil || len(m.ManagedNetworks) > 64 ||
 		len(m.Rules) > 1024 || !safeInterface(m.UplinkInterface) || len(b.ControllerInitiators) != 0 {
 		return errors.New("policy: invalid named network model or controller-wide permissions")
 	}
@@ -129,6 +138,18 @@ func validateNetworkModel(b Baseline) error {
 				return errors.New("policy: uplink overlaps a named network")
 			}
 			interfaces[name] = true
+		}
+	}
+	if m.LiveWAN != nil {
+		if err := m.LiveWAN.Validate(m.UplinkInterface, interfaces, m.ServicePrefixes); err != nil {
+			return err
+		}
+		for _, zone := range b.Zones {
+			for _, name := range zone.Interfaces {
+				if _, delegated := m.LiveWAN.Subnets[name]; delegated && len(zone.Interfaces) != 1 {
+					return errors.New("policy: ambiguous delegation attachment")
+				}
+			}
 		}
 	}
 	// In the shared model NAT64 IDs are their image-owned TUN names. NAT46 is

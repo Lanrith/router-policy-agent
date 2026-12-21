@@ -50,6 +50,7 @@ const (
 // Invalidate removes either the published identity cohort or all connections
 // carrying the fixed TUN policy marks. Neither operation grants permission.
 type Options struct {
+	Retire     func(context.Context, []netip.Addr) error
 	Commit     func(context.Context, Batch) error
 	Invalidate func(context.Context, CleanupScope) error
 	Clock      func() time.Time
@@ -65,6 +66,7 @@ type Backend struct {
 	history        state.Classification
 	ownership      policy.Ownership
 	bindings       map[string]int
+	grantPairs     map[string][2]netip.Addr
 	cleanupPending bool
 	configured     bool
 }
@@ -93,9 +95,13 @@ func New(baseline policy.Baseline, options Options) (*Backend, error) {
 
 // Enforcement connects the existing authenticated engine to data-only writes.
 func (b *Backend) Enforcement() agent.Enforcement {
-	return agent.Enforcement{Seal: b.Seal, Apply: b.Apply, RefreshOwnership: b.RefreshOwnership,
+	enforcement := agent.Enforcement{Seal: b.Seal, Apply: b.Apply, RefreshOwnership: b.RefreshOwnership,
 		ClearOwnership: b.ClearOwnership, RefreshConfiguration: b.RefreshConfiguration,
 		ClearConfiguration: b.ClearConfiguration, Close: b.Close}
+	if b.options.Retire != nil && b.baseline.NetworkModel.LiveWAN != nil {
+		enforcement.ReconcileOwnership = b.reconcileOwnership
+	}
+	return enforcement
 }
 
 func (b *Backend) acquire(ctx context.Context) error {
@@ -194,6 +200,7 @@ func (b *Backend) Seal(ctx context.Context, history state.Classification) error 
 	if err := b.remember(history); err != nil {
 		return err
 	}
+	b.grantPairs = nil
 	return b.commit(ctx, grantsClosed()+b.historyProgram())
 }
 
@@ -209,6 +216,7 @@ func (b *Backend) ClearOwnership(ctx context.Context) error {
 func (b *Backend) clearOwnership(ctx context.Context) error {
 	b.ownership = policy.Ownership{}
 	b.bindings = map[string]int{}
+	b.grantPairs = nil
 	if err := b.commit(ctx, grantsClosed()+bindingsClosed()); err != nil {
 		return err
 	}
@@ -236,7 +244,7 @@ func (b *Backend) RefreshOwnership(ctx context.Context, evidence policy.Ownershi
 	continuous := oldErr == nil && old.Fingerprint == snapshot.Fingerprint
 	if continuous {
 		for i := range old.Addresses {
-			if _, err := b.ownership.Remaining(i, b.options.Clock()); err != nil {
+			if _, err := b.ownership.AttachmentRemaining(i, b.options.Clock()); err != nil {
 				continuous = false
 				break
 			}
@@ -247,6 +255,10 @@ func (b *Backend) RefreshOwnership(ctx context.Context, evidence policy.Ownershi
 			return err
 		}
 	}
+	return b.publishOwnership(ctx, evidence, snapshot)
+}
+
+func (b *Backend) publishOwnership(ctx context.Context, evidence policy.Ownership, snapshot policy.OwnershipSnapshot) error {
 	// Include rendering in the same allowance subtracted from every sampled
 	// lifetime. A large collection cannot extend its first elements while the
 	// remaining elements are rendered or the program is inspected.
@@ -262,7 +274,7 @@ func (b *Backend) RefreshOwnership(ctx context.Context, evidence policy.Ownershi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		remaining, err := evidence.Remaining(i, b.options.Clock())
+		remaining, err := evidence.AttachmentRemaining(i, b.options.Clock())
 		if err != nil {
 			return err
 		}
@@ -281,20 +293,8 @@ func (b *Backend) RefreshOwnership(ctx context.Context, evidence policy.Ownershi
 		}
 		key := fmt.Sprintf("inet lanrith tp_dest%d", family)
 		elements[key] = append(elements[key], fmt.Sprintf("%s . %s timeout %dms", strconv.Quote(address.Interface), address.Address, ms))
-		endpoint, err := policy.Resolve(b.baseline, address.Address)
-		if err != nil {
+		if err := b.cleanupSelectors(address.Address, addresses); err != nil {
 			return err
-		}
-		for _, variant := range endpoint.Variants {
-			addresses[variant] = true
-		}
-		// NAT46's algorithmic source is a negative cleanup selector, not an
-		// additional permission or an observed allocation. Retire its peer-side
-		// connection as well as the client's original IPv4 connection.
-		if prefix := b.baseline.NetworkModel.NAT46Prefix; address.Address.Is4() && prefix != nil {
-			translated, original := prefix.Addr().As16(), address.Address.As4()
-			copy(translated[12:], original[:])
-			addresses[netip.AddrFrom16(translated)] = true
 		}
 		refs[address.BindingRef] = i
 	}
@@ -355,6 +355,7 @@ func (b *Backend) Apply(ctx context.Context, authorization policy.Authorization,
 		return errors.New("tunpolicy: authorization baseline unavailable")
 	}
 	entries := map[string]int64{}
+	pairs := map[string][2]netip.Addr{}
 	for i, grant := range candidate.Grants {
 		reference, err := authorization.BindingReference(ctx, i)
 		if err != nil {
@@ -392,6 +393,7 @@ func (b *Backend) Apply(ctx context.Context, authorization policy.Authorization,
 				}
 				key := fmt.Sprintf("tp_grants%d { %s . %s . %s . %d", family, src, dst, grant.Protocol, grant.Port)
 				entries[key] = max(entries[key], ms)
+				pairs[key] = [2]netip.Addr{src, dst}
 				if len(entries) > maximumElements {
 					return errors.New("tunpolicy: grant capacity exceeded")
 				}
@@ -408,7 +410,11 @@ func (b *Backend) Apply(ctx context.Context, authorization policy.Authorization,
 	for _, key := range keys {
 		fmt.Fprintf(&text, "add element inet lanrith %s timeout %dms }\n", key, entries[key])
 	}
-	return b.commit(ctx, text.String())
+	if err := b.commit(ctx, text.String()); err != nil {
+		return err
+	}
+	b.grantPairs = pairs
+	return nil
 }
 
 // RefreshConfiguration opens startup only after the engine has restored history.
@@ -435,6 +441,7 @@ func (b *Backend) ClearConfiguration(ctx context.Context) error {
 	}
 	defer b.release()
 	b.configured = false
+	b.grantPairs = nil
 	if err := b.commit(ctx, flush("tp_started")+grantsClosed()+bindingsClosed()); err != nil {
 		return err
 	}
@@ -453,6 +460,7 @@ func (b *Backend) Close(ctx context.Context, history state.Classification) error
 	b.configured = false
 	b.ownership = policy.Ownership{}
 	b.bindings = map[string]int{}
+	b.grantPairs = nil
 	if err := b.commit(ctx, flush("tp_started")+grantsClosed()+bindingsClosed()+b.historyProgram()); err != nil {
 		return err
 	}

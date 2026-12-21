@@ -25,7 +25,7 @@ func fixturePlacementLinks() []byte {
 func fixturePlacement() placementObservation {
 	return placementObservation{
 		observedAt: fixtureTime().Add(74 * time.Second), identity: strings.Repeat("a", 64),
-		neighbors: []ipv4Neighbor{{ip: netip.MustParseAddr("192.0.2.80"), mac: "02:aa:bb:cc:dd:ee", confirmedAt: fixtureTime().Add(20 * time.Second)}},
+		neighbors: []linkNeighbor{{ip: netip.MustParseAddr("192.0.2.80"), mac: "02:aa:bb:cc:dd:ee", confirmedAt: fixtureTime().Add(20 * time.Second)}},
 	}
 }
 
@@ -132,7 +132,7 @@ func TestBindPlacementClipsAndWithholds(t *testing.T) {
 			value := candidate
 			switch name {
 			case "missing":
-				placement.neighbors = []ipv4Neighbor{}
+				placement.neighbors = []linkNeighbor{}
 			case "wrong mac":
 				placement.neighbors[0].mac = "02:aa:bb:cc:dd:ff"
 			case "duplicate":
@@ -173,7 +173,7 @@ func TestCollectorPlacementRecheck(t *testing.T) {
 					calls++
 					value := fixturePlacement()
 					if name == "missing first" && calls == 1 {
-						value.neighbors = []ipv4Neighbor{}
+						value.neighbors = []linkNeighbor{}
 					}
 					if name == "first loss" || name == "last loss" && calls == 2 {
 						return placementObservation{}, errors.New("synthetic source loss")
@@ -183,7 +183,7 @@ func TestCollectorPlacementRecheck(t *testing.T) {
 						case "advanced confirmation":
 							value.neighbors[0].confirmedAt = captured.observedAt.Add(-time.Second)
 						case "missing":
-							value.neighbors = []ipv4Neighbor{}
+							value.neighbors = []linkNeighbor{}
 						case "changed mac":
 							value.neighbors[0].mac = "02:aa:bb:cc:dd:ff"
 						case "changed link":

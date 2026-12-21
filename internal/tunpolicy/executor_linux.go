@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,14 +16,23 @@ import (
 	"time"
 
 	"github.com/lanrith/router-policy-agent/internal/hostfs"
+	"github.com/lanrith/router-policy-agent/internal/wan"
 )
 
 // Executor owns checked executable descriptors for fixed nft and conntrack
 // operations. The service must join publishers before closing these resources.
-type Executor struct{ nft, conntrack *os.File }
+type Executor struct {
+	nft, conntrack *os.File
+	live           map[string]string
+}
 
 // OpenExecutor pins root-owned ELF binaries without executing or changing state.
 func OpenExecutor(ctx context.Context, nft, conntrack string) (*Executor, error) {
+	return OpenWANExecutor(ctx, nft, conntrack, nil)
+}
+
+// OpenWANExecutor takes the mutable object names from the pinned model only.
+func OpenWANExecutor(ctx context.Context, nft, conntrack string, contract *wan.Contract) (*Executor, error) {
 	n, err := openExecutable(ctx, nft)
 	if err != nil {
 		return nil, err
@@ -31,7 +41,7 @@ func OpenExecutor(ctx context.Context, nft, conntrack string) (*Executor, error)
 	if err != nil {
 		return nil, errors.Join(err, n.Close())
 	}
-	return &Executor{nft: n, conntrack: c}, nil
+	return &Executor{nft: n, conntrack: c, live: contract.Objects()}, nil
 }
 
 func openExecutable(ctx context.Context, path string) (*os.File, error) {
@@ -144,7 +154,7 @@ func (e *Executor) listing(ctx context.Context, expected string) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	actual, err := ProgramDigest([]byte(output))
+	actual, err := programDigest([]byte(output), e.live, false)
 	if err != nil {
 		return nil, err
 	}
@@ -193,4 +203,27 @@ func (e *Executor) Observe(ctx context.Context, expected string) (int, error) {
 		}
 	}
 	return count, ctx.Err()
+}
+
+// Retire deletes exact endpoints only. Use the fixed batch grammar with typed
+// IP literals, no labels, and no command or argument supplied by a reader.
+func (e *Executor) Retire(ctx context.Context, addresses []netip.Addr) error {
+	if ctx == nil || len(addresses) == 0 || len(addresses) > 4*maximumElements {
+		return errors.New("tunpolicy: invalid retirement scope")
+	}
+	var commands strings.Builder
+	for _, ip := range addresses {
+		if !ip.IsGlobalUnicast() || ip.Is4In6() || ip.Zone() != "" {
+			return errors.New("tunpolicy: invalid retirement address")
+		}
+		family := "ipv6"
+		if ip.Is4() {
+			family = "ipv4"
+		}
+		for _, field := range []string{"--orig-src", "--orig-dst", "--reply-src", "--reply-dst"} {
+			fmt.Fprintf(&commands, "-D -f %s %s %s\n", family, field, ip)
+		}
+	}
+	_, _, err := run(ctx, e.conntrack, commands.String(), "-R", "-")
+	return err
 }

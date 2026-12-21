@@ -103,8 +103,17 @@ func collectedBindings(collected Collection, options BindingPublisherOptions, no
 			continue
 		}
 		validScope := record.Interface == options.Collector.Placement.Interface && record.VLAN == options.Collector.VLAN
-		validAddress := len(record.Addresses) == 1 && record.Addresses[0].Source == "kea_dhcp4" &&
-			options.Collector.Kea.Prefix.Contains(record.Addresses[0].IP)
+		validAddress := len(record.Addresses) > 0
+		ipv4 := false
+		for _, address := range record.Addresses {
+			switch {
+			case address.Source == "kea_dhcp4" && !ipv4 && options.Collector.Kea.Prefix.Contains(address.IP):
+				ipv4 = true
+			case address.Source == "qualified_ipv6" && address.IP.Is6() && !address.IP.Is4In6():
+			default:
+				validAddress = false
+			}
+		}
 		if !validScope || !validAddress {
 			return binding.Snapshot{}, errors.New("radius: binding escaped enrolled scope")
 		}

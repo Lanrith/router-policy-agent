@@ -636,8 +636,9 @@ guards and actual destination-MAC checks at final egress for native and reviewed
 translated paths. Those guards are prerequisites, not enabled by this mode.
 Dropping recent ARP confirmation accepts less independent placement evidence;
 it does not remove MAC-cloning risk or strengthen MAC-based authentication.
-This mode qualifies no native IPv6 or static address and adds no probe,
-controller client, daemon, dependency or capability.
+The shadow mode only proposes IPv4 addresses. The enrolled enforcement
+publisher can separately qualify [exact IPv6 addresses](live-wan.md#managed-ipv6-clients)
+from authenticated session reports and confirmed NDP observations.
 
 #### Shared collection and deployment boundary
 

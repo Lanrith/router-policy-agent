@@ -46,6 +46,9 @@ type Persistence struct {
 // from its diagnostic snapshot or a newly sampled UTC clock.
 // A successful callback is not itself packet-level evidence of those properties.
 type Enforcement struct {
+	// ReconcileOwnership is available only with exact endpoint withdrawal.
+	// Classifier changes involving MACs still require a full sealed rotation.
+	ReconcileOwnership   func(context.Context, policy.Ownership, state.Classification) error
 	Seal                 func(context.Context, state.Classification) error
 	Apply                func(context.Context, policy.Authorization, state.Classification) error
 	RefreshOwnership     func(context.Context, policy.Ownership) error

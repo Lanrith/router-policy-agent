@@ -119,6 +119,8 @@ single-run RADIUS/DHCP observer. It writes a private shadow report and prints
 counts; it cannot enable firewall enforcement. Build with `CGO_ENABLED=0` and
 follow the [configuration and isolation requirements](docs/directory-and-radius.md#running-the-shadow-collector).
 
+For dynamic WANs and managed IPv6, see the [live WAN policy contract](docs/live-wan.md).
+
 ## Policy specification
 
 The group-only `network_policy_v1` attribute carries a JSON string. Policy uses group IDs, not a switch on group names. Each device must have exactly one placement group. Up to 16 network groups may contribute compatible permissions; duplicate permissions retain every contributor so removing one group does not erase another group's valid grant.

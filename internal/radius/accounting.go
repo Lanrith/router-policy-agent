@@ -62,7 +62,36 @@ type Session struct {
 	ValidUntil    time.Time  `json:"valid_until"`
 	IPv4          netip.Addr `json:"ipv4"`
 	ReportedVLAN  uint16     `json:"reported_vlan"`
-	IPv6Reported  bool       `json:"ipv6_reported"`
+	reported6     reportedAddresses
+	IPv6Reported  bool `json:"ipv6_reported"`
+}
+
+// Keep this comparable so rechecks detect additions and withdrawals. A prefix
+// or interface ID never implies ownership of an individual SLAAC address.
+type reportedAddresses [16]netip.Addr
+
+func parseReportedAddresses(raw string) (reportedAddresses, error) {
+	var addresses reportedAddresses
+	if raw == "" {
+		return addresses, nil
+	}
+	count := 0
+	for value := range strings.SplitSeq(raw, ",") {
+		addr, err := netip.ParseAddr(strings.TrimSpace(value))
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+			return reportedAddresses{}, errors.New("radius: invalid reported IPv6")
+		}
+		if !addr.IsGlobalUnicast() || slices.Contains(addresses[:count], addr) {
+			continue
+		}
+		if count == len(addresses) {
+			return reportedAddresses{}, errBudget
+		}
+		addresses[count] = addr
+		count++
+	}
+	slices.SortFunc(addresses[:count], netip.Addr.Compare)
+	return addresses, nil
 }
 
 type accountingEvent struct {
@@ -99,6 +128,7 @@ type event struct {
 	VLAN         uint16
 	Port         string
 	IPv6         bool
+	Addresses6   reportedAddresses
 }
 
 type sessionState struct {
@@ -288,6 +318,10 @@ func normalize(raw accountingEvent, scope Scope, now time.Time) (event, error) {
 			return event{}, errors.New("radius: invalid reported IPv4")
 		}
 	}
+	addresses6, err := parseReportedAddresses(raw.IPv6Addresses)
+	if err != nil {
+		return event{}, err
+	}
 	vlan, err := reportedVLAN(raw.VLANReportedHex)
 	if err != nil {
 		return event{}, err
@@ -297,8 +331,9 @@ func normalize(raw accountingEvent, scope Scope, now time.Time) (event, error) {
 		WallOriginal: original, MAC: mac, NAS: nas,
 		Key:    digest(scope.BootID, nas.String(), hex.EncodeToString(sessionID)),
 		Status: raw.Status, Original: original, Duration: duration, IP: ip, VLAN: vlan,
-		Port: digest(raw.NASPort, raw.NASPortType, hex.EncodeToString(portID)),
-		IPv6: raw.IPv6Addresses != "" || raw.IPv6Prefixes != "" || raw.InterfaceID != "",
+		Port:       digest(raw.NASPort, raw.NASPortType, hex.EncodeToString(portID)),
+		Addresses6: addresses6,
+		IPv6:       raw.IPv6Addresses != "" || raw.IPv6Prefixes != "" || raw.InterfaceID != "",
 	}, nil
 }
 
@@ -315,16 +350,19 @@ func (state *sessionState) apply(item event) error {
 			delete(state.Negative, address)
 		}
 	}
-	if item.IP.IsValid() {
+	for _, address := range append(item.Addresses6[:], item.IP) {
+		if !address.IsValid() {
+			continue
+		}
 		if state.Negative == nil {
 			state.Negative = make(map[netip.Addr]time.Time)
 		}
 		until := item.Original.Add(Freshness)
-		if until.After(state.Negative[item.IP]) {
-			state.Negative[item.IP] = until
+		if until.After(state.Negative[address]) {
+			state.Negative[address] = until
 		}
 	}
-	if len(state.Negative) > 16 {
+	if len(state.Negative) > 32 {
 		return errBudget
 	}
 	return nil
@@ -402,8 +440,15 @@ func current(states map[string]*sessionState, now time.Time) Observation {
 		if state.Closed {
 			continue
 		}
-		if evidence := state.Last; evidence.IP.IsValid() && now.Before(evidence.Original.Add(Freshness)) {
-			claim(evidence.IP, evidence.MAC)
+		if evidence := state.Last; now.Before(evidence.Original.Add(Freshness)) {
+			if evidence.IP.IsValid() {
+				claim(evidence.IP, evidence.MAC)
+			}
+			for _, address := range evidence.Addresses6 {
+				if address.IsValid() {
+					claim(address, evidence.MAC)
+				}
+			}
 		}
 		negative := false
 		for address, until := range state.Negative {
@@ -428,12 +473,18 @@ func current(states map[string]*sessionState, now time.Time) Observation {
 			continue
 		}
 		state := active[0]
+		addresses := state.Last.Addresses6
+		for i, addr := range addresses {
+			if conflicted[addr] {
+				addresses[i] = netip.Addr{}
+			}
+		}
 		result.Sessions = append(result.Sessions, Session{
 			MAC: mac, NAS: state.Last.NAS,
 			AssociationID: digest(state.First.Key, strconv.FormatInt(state.First.Original.Unix(), 10)),
 			StartedAt:     state.First.Original, ObservedAt: state.Last.Original,
 			ValidUntil: state.Last.Original.Add(Freshness), IPv4: state.Last.IP,
-			ReportedVLAN: state.Last.VLAN, IPv6Reported: state.Last.IPv6,
+			reported6: addresses, ReportedVLAN: state.Last.VLAN, IPv6Reported: state.Last.IPv6,
 		})
 	}
 	slices.SortFunc(result.Sessions, func(a, b Session) int { return strings.Compare(a.MAC, b.MAC) })
@@ -441,7 +492,7 @@ func current(states map[string]*sessionState, now time.Time) Observation {
 }
 
 func samePlacement(a, b event) bool {
-	return a.IP == b.IP && a.VLAN == b.VLAN && a.Port == b.Port && a.IPv6 == b.IPv6
+	return a.IP == b.IP && a.VLAN == b.VLAN && a.Port == b.Port && a.IPv6 == b.IPv6 && a.Addresses6 == b.Addresses6
 }
 
 func unsigned(value string, maximum uint64) (uint64, error) {

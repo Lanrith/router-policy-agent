@@ -42,6 +42,12 @@ func (compiler *Compiler) ClassifyBindings(
 	if !identifier.MatchString(snapshot.Generation) {
 		return nil, errors.New("policy: invalid classification binding generation")
 	}
+	projected, qualified, projectionErr := compiler.projectBindings(snapshot)
+	if projectionErr != nil {
+		return nil, projectionErr
+	}
+	compiler, snapshot = projected, qualified
+
 	addresses := map[netip.Addr]bool{}
 	counts := [2]int{}
 	for _, record := range snapshot.Records {

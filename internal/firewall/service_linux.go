@@ -43,6 +43,7 @@ type nativeNAT64Supervisor interface {
 // inert; no current executable installs or enables it. Production qualification
 // of bindings, boot ordering, release pins, time and packet paths is still required.
 type guardedService struct {
+	liveWAN   bool
 	tun       bool
 	engine    *agent.Engine
 	server    *ipc.Server
@@ -214,6 +215,9 @@ func (s *guardedService) superviseOwnership(ctx context.Context) error {
 		}
 		err := s.engine.RefreshBindings(ctx)
 		delay := 10 * time.Second
+		if s.liveWAN {
+			delay = 2 * time.Second
+		}
 		if errors.Is(err, agent.ErrBindingsPending) {
 			// RefreshBindings already clears ownership and application permits
 			// while retaining deny-only history. A producer's explicit negative

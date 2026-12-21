@@ -3,16 +3,19 @@ package firewall
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/lanrith/router-policy-agent/internal/agent"
+	"github.com/lanrith/router-policy-agent/internal/binding"
 	"github.com/lanrith/router-policy-agent/internal/hostfs"
 	"github.com/lanrith/router-policy-agent/internal/ipc"
 	"github.com/lanrith/router-policy-agent/internal/policy"
 	"github.com/lanrith/router-policy-agent/internal/state"
 	"github.com/lanrith/router-policy-agent/internal/tunpolicy"
+	"github.com/lanrith/router-policy-agent/internal/wan"
 )
 
 func loadTUNProfile(ctx context.Context, config helperConfig) (tunProfile, policy.Baseline, error) {
@@ -51,7 +54,7 @@ func openTUNResources(ctx context.Context, config helperConfig, clock func() tim
 	if r.profile.ProgramSHA256 != config.ExpectedGeneration.FloorHash {
 		return nil, errors.New("firewall: TUN program generation differs")
 	}
-	r.executor, err = tunpolicy.OpenExecutor(ctx, config.NFTExecutable, config.ConntrackExecutable)
+	r.executor, err = tunpolicy.OpenWANExecutor(ctx, config.NFTExecutable, config.ConntrackExecutable, r.baseline.NetworkModel.LiveWAN)
 	if err != nil {
 		return nil, err
 	}
@@ -74,6 +77,9 @@ func openTUNResources(ctx context.Context, config helperConfig, clock func() tim
 				}
 				return r.executor.Commit(ctx, batch)
 			})
+		},
+		Retire: func(ctx context.Context, addresses []netip.Addr) error {
+			return r.gate.fence.With(ctx, func(ctx context.Context, _ *os.Root) error { return r.executor.Retire(ctx, addresses) })
 		},
 		Invalidate: func(ctx context.Context, scope tunpolicy.CleanupScope) error {
 			return r.gate.fence.With(ctx, func(ctx context.Context, _ *os.Root) error { return r.executor.Invalidate(ctx, scope) })
@@ -112,6 +118,20 @@ func runTUNService(ctx context.Context, options configuredOptions, config helper
 	deps := agent.Options{Mode: agent.Enforce,
 		State:    agent.Persistence{Load: r.store.Load, Save: r.store.Save, AdvanceOwnershipEpoch: r.store.AdvanceOwnershipEpoch},
 		Bindings: options.bindings, Clock: clock, Firewall: r.backend.Enforcement()}
+	hasLiveWAN := r.baseline.NetworkModel.LiveWAN != nil
+	if hasLiveWAN {
+		deps.Bindings = func(ctx context.Context) (binding.Snapshot, error) {
+			snapshot, err := options.bindings(ctx)
+			if err != nil {
+				return binding.Snapshot{}, err
+			}
+			snapshot.LiveWAN, err = wan.Read(ctx)
+			if err != nil || snapshot.LiveWAN.Remaining() <= tunpolicy.CommitBudget+time.Second {
+				return binding.Snapshot{}, errors.Join(binding.ErrIncomplete, err)
+			}
+			return snapshot, nil
+		}
+	}
 	if os.Getenv("NOTIFY_SOCKET") != "" {
 		deps.WaitingForClock = notifyWaitingForClock
 	}
@@ -166,7 +186,7 @@ func runTUNService(ctx context.Context, options configuredOptions, config helper
 		}
 		workers.Go(func() { _ = observer.Serve(observerCtx, options.observations) })
 	}
-	service := &guardedService{engine: engine, server: server, readerUID: config.ReaderUID, tun: true}
+	service := &guardedService{engine: engine, server: server, readerUID: config.ReaderUID, tun: true, liveWAN: hasLiveWAN}
 	return service.serveListeners(ctx, serviceListeners{requests: options.requests, status: options.status, operator: status, ready: notifyReady})
 }
 

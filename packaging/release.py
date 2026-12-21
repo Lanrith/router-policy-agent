@@ -68,6 +68,13 @@ def main():
                     marker = root/'usr/share/router-policy-agent/binding-worker-v1'
                     marker.parent.mkdir(parents=True)
                     marker.write_text('binding-worker-v1\n')
+                capabilities = {'router-policy-helper': 'live-wan-v2',
+                                'router-policy-collector': 'ipv6-ownership-v1'}
+                if package in capabilities:
+                    capability = capabilities[package]
+                    marker = root/'usr/share/router-policy-agent'/capability
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text(capability+'\n')
                 shutil.copyfile('LICENSE', root/('usr/share/doc/'+package+'/copyright'))
                 shutil.copyfile(notices, root/('usr/share/doc/'+package+'/THIRD-PARTY-NOTICES'))
                 (root/'DEBIAN/control').write_text(
