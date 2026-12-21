@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/lanrith/router-policy-agent/internal/binding"
@@ -194,6 +195,35 @@ func (engine *Engine) refreshOwnership(ctx context.Context, bindings binding.Sna
 	}
 	if engine.options.Mode == Shadow {
 		return nil
+	}
+	// The TUN backend can retain continuously owned addresses under the
+	// same MAC classifiers. Persisted deny-only history is installed before
+	// any new ownership can be published. A changed MAC cohort, a gap in
+	// supervision or a failed classification still requires the full seal.
+	if reconcile := engine.options.Firewall.ReconcileOwnership; reconcile != nil &&
+		engine.ownershipFingerprint != "" && engine.configurationEpoch != 0 && !engine.classificationFailed {
+		union, _, err := engine.classificationUnion(history)
+		if err != nil {
+			return err
+		}
+		if slices.Equal(union.MACs, engine.classification.MACs) {
+			if snapshot.Fingerprint != engine.ownershipFingerprint {
+				if err := engine.advanceOwnershipEpoch(ctx); err != nil {
+					return err
+				}
+			}
+			current, err := evidence.InEpoch(ctx, engine.ownershipEpoch)
+			if err != nil {
+				return err
+			}
+			if err := reconcile(ctx, current, union); err != nil {
+				engine.ownershipFingerprint = ""
+				return errors.Join(err, engine.options.Firewall.ClearOwnership(ctx))
+			}
+			engine.classification = union
+			engine.ownershipFingerprint = snapshot.Fingerprint
+			return nil
+		}
 	}
 	rotated, err := engine.publishClassification(ctx, history)
 	if err != nil {

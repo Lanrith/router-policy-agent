@@ -41,7 +41,7 @@ type PlacementOptions struct {
 	BindingMode string
 }
 
-type ipv4Neighbor struct {
+type linkNeighbor struct {
 	ip          netip.Addr
 	mac         string
 	confirmedAt time.Time
@@ -51,7 +51,8 @@ type ipv4Neighbor struct {
 type placementObservation struct {
 	observedAt time.Time
 	identity   string
-	neighbors  []ipv4Neighbor
+	neighbors  []linkNeighbor
+	neighbors6 map[netip.Addr]linkNeighbor
 }
 
 type placementLink struct {
@@ -135,6 +136,18 @@ func capturePlacement(ctx context.Context, options PlacementOptions) (observed p
 	if err != nil {
 		return placementObservation{}, err
 	}
+	var neighbors6 map[netip.Addr]linkNeighbor
+	if options.BindingMode == placementGuarded {
+		sampled := time.Now().UTC()
+		rows, err := runPlacementCommand(ctx, executable, []string{"ip", "-j", "-s", "-6", "neigh", "show"})
+		if err != nil {
+			return placementObservation{}, err
+		}
+		neighbors6, err = decodeIPv6Neighbors(rows, options.Interface, sampled)
+		if err != nil {
+			return placementObservation{}, err
+		}
+	}
 	after, err := runPlacementIP(ctx, executable, false)
 	if err != nil {
 		return placementObservation{}, err
@@ -149,7 +162,7 @@ func capturePlacement(ctx context.Context, options PlacementOptions) (observed p
 		return placementObservation{}, errors.Join(errors.New("radius: placement boot or clock conflict"), ctx.Err())
 	}
 	return placementObservation{
-		observedAt: started.UTC(), neighbors: neighbors,
+		observedAt: started.UTC(), neighbors: neighbors, neighbors6: neighbors6,
 		identity: digest(boot, options.Interface, options.Parent, strconv.Itoa(first.index), strconv.Itoa(first.parent), first.mac),
 	}, nil
 }
@@ -162,6 +175,10 @@ func runPlacementIP(ctx context.Context, executable *os.File, neighbors bool) ([
 	if neighbors {
 		arguments = []string{"ip", "-j", "-s", "-4", "neigh", "show"}
 	}
+	return runPlacementCommand(ctx, executable, arguments)
+}
+
+func runPlacementCommand(ctx context.Context, executable *os.File, arguments []string) ([]byte, error) {
 	command := exec.CommandContext(ctx, "/proc/self/fd/3")
 	command.Args, command.ExtraFiles = arguments, []*os.File{executable}
 	command.Env = []string{"LC_ALL=C", "TZ=UTC", "PATH=/usr/bin"}
@@ -243,7 +260,7 @@ func decodePlacementLinks(data []byte, options PlacementOptions) (placementLink,
 	return selected, nil
 }
 
-func decodePlacementNeighbors(data []byte, iface string, sampled time.Time, mode string) ([]ipv4Neighbor, error) {
+func decodePlacementNeighbors(data []byte, iface string, sampled time.Time, mode string) ([]linkNeighbor, error) {
 	if !validPlacementMode(mode) {
 		return nil, errors.New("radius: invalid placement mode")
 	}
@@ -251,7 +268,7 @@ func decodePlacementNeighbors(data []byte, iface string, sampled time.Time, mode
 	if err != nil {
 		return nil, err
 	}
-	neighbors := []ipv4Neighbor{}
+	neighbors := []linkNeighbor{}
 	seen := make(map[string]bool)
 	for _, row := range rows {
 		var address, dev string
@@ -271,23 +288,29 @@ func decodePlacementNeighbors(data []byte, iface string, sampled time.Time, mode
 		if dev != iface {
 			continue
 		}
-		state := []string{}
-		var mac string
-		var age uint32
-		if !placementField(row, "state", &state) || !slices.Equal(state, []string{"REACHABLE"}) ||
-			!placementField(row, "lladdr", &mac) || !placementField(row, "confirmed", &age) {
-			continue // Unresolved, idle/stale and permanent entries provide no current placement.
+		if current := confirmedNeighbor(row, ip, sampled); !current.conflict {
+			neighbors = append(neighbors, current)
 		}
-		canonical, err := policy.CanonicalMAC(mac)
-		if unsupportedNeighbor(row) || err != nil || canonical != mac || !ip.IsGlobalUnicast() || age >= uint32(Freshness/time.Second) {
-			continue
-		}
-		// iproute2 truncates kernel confirmation age to seconds. Subtract one
-		// additional second from query START, never use cache reread as a heartbeat.
-		confirmed := sampled.Add(-(time.Duration(age) + 1) * time.Second)
-		neighbors = append(neighbors, ipv4Neighbor{ip: ip, mac: mac, confirmedAt: confirmed})
 	}
 	return neighbors, nil
+}
+
+func confirmedNeighbor(row map[string]json.RawMessage, ip netip.Addr, sampled time.Time) linkNeighbor {
+	state := []string{}
+	var mac string
+	var age uint32
+	if !placementField(row, "state", &state) || !slices.Equal(state, []string{"REACHABLE"}) ||
+		!placementField(row, "lladdr", &mac) || !placementField(row, "confirmed", &age) {
+		return linkNeighbor{ip: ip, conflict: true}
+	}
+	canonical, err := policy.CanonicalMAC(mac)
+	if unsupportedNeighbor(row) || err != nil || canonical != mac || !ip.IsGlobalUnicast() || age >= uint32(Freshness/time.Second) {
+		return linkNeighbor{ip: ip, conflict: true}
+	}
+	// iproute2 truncates kernel confirmation age to seconds. Subtract one
+	// additional second from query START, never use cache reread as a heartbeat.
+	confirmed := sampled.Add(-(time.Duration(age) + 1) * time.Second)
+	return linkNeighbor{ip: ip, mac: mac, confirmedAt: confirmed}
 }
 
 func unsupportedNeighbor(row map[string]json.RawMessage) bool {
@@ -301,8 +324,8 @@ func unsupportedNeighbor(row map[string]json.RawMessage) bool {
 
 // guardedNeighbor preserves contradictions rather than discarding them as an
 // absent cache entry. ARP is a conflict check here, not an ownership heartbeat.
-func guardedNeighbor(row map[string]json.RawMessage, ip netip.Addr, selectedInterface bool) ipv4Neighbor {
-	neighbor := ipv4Neighbor{ip: ip, conflict: true}
+func guardedNeighbor(row map[string]json.RawMessage, ip netip.Addr, selectedInterface bool) linkNeighbor {
+	neighbor := linkNeighbor{ip: ip, conflict: true}
 	state := []string{}
 	var mac string
 	var age uint32
@@ -336,7 +359,7 @@ func bindPlacement(
 	if err != nil || checked != candidate || !validObservation {
 		return binding.Record{}, errors.New("radius: unqualified placement candidate")
 	}
-	matches := []ipv4Neighbor{}
+	matches := []linkNeighbor{}
 	for _, neighbor := range observed.neighbors {
 		if neighbor.ip == candidate.IP {
 			matches = append(matches, neighbor)

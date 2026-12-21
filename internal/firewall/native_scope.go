@@ -40,7 +40,7 @@ func newNativeRuleSet(baseline policy.Baseline) (*nativeRuleSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	if owned.NetworkModel == nil {
+	if owned.NetworkModel == nil || owned.NetworkModel.LiveWAN != nil {
 		return nil, errors.New("firewall: native ordered predicates require a named model")
 	}
 	compiler, err := policy.New(owned)

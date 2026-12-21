@@ -220,6 +220,9 @@ func collectIPv4(ctx context.Context, options CollectorOptions, sources collecti
 			identities = append(identities, first.Addresses[0].OwnershipID, first.Addresses[0].ValidUntil.UTC().Format(time.RFC3339Nano))
 		}
 	}
+	if options.managedMACs != nil && options.Placement != nil && options.Placement.BindingMode == placementGuarded {
+		identities = append(identities, addQualifiedIPv6(&result, sessions, firstPlacement, lastPlacement, *options.Placement)...)
+	}
 	result.Generation = digest(identities...)
 	return result, nil
 }
@@ -247,6 +250,7 @@ func recheckSessions(previous, next history, expected Observation, sessions []Se
 			newer.ObservedAt, newer.ValidUntil = session.ObservedAt, session.ValidUntil
 		}
 		if !ok || newer != session {
+			sessions[i].reported6 = reportedAddresses{}
 			leases[i] = kea.Observation{}
 		}
 	}

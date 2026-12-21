@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/netip"
 	"time"
+
+	"github.com/lanrith/router-policy-agent/internal/wan"
 )
 
 // ErrIncomplete is a trusted producer's explicit negative publication while it
@@ -15,11 +17,13 @@ var ErrIncomplete = errors.New("binding: evidence collection is incomplete")
 // Snapshot must be produced by a router-trusted collector, not the directory
 // reader. The applier checks file/socket ownership separately from this schema.
 type Snapshot struct {
-	SchemaVersion int       `json:"schema_version"`
-	Generation    string    `json:"generation"`
-	ObservedAt    time.Time `json:"observed_at"`
-	Complete      bool      `json:"complete"`
-	Records       []Record  `json:"records"`
+	// LiveWAN comes from the privileged local reader, never the binding file.
+	LiveWAN       *wan.State `json:"-"`
+	SchemaVersion int        `json:"schema_version"`
+	Generation    string     `json:"generation"`
+	ObservedAt    time.Time  `json:"observed_at"`
+	Complete      bool       `json:"complete"`
+	Records       []Record   `json:"records"`
 }
 
 // Record combines a current, actual NAS association with address ownership.

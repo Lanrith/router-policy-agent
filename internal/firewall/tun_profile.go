@@ -26,10 +26,14 @@ func BuildTUNImageProfile(ctx context.Context, baseline, listing []byte, physica
 	if ctx == nil {
 		return ImageProfileArtifacts{}, errors.New("firewall: missing build context")
 	}
-	if _, err := policy.DecodeBaseline(baseline); err != nil {
+	model, err := policy.DecodeBaseline(baseline)
+	if err != nil {
 		return ImageProfileArtifacts{}, err
 	}
-	digest, err := tunpolicy.ProgramDigest(listing)
+	if model.NetworkModel == nil {
+		return ImageProfileArtifacts{}, errors.New("firewall: TUN profile requires named networks")
+	}
+	digest, err := tunpolicy.ImageProgramDigest(listing, model.NetworkModel.LiveWAN)
 	if err != nil {
 		return ImageProfileArtifacts{}, err
 	}

@@ -19,12 +19,13 @@ import (
 // no directory permission. BindingRef identifies the association and ownership
 // episode without exposing the producer's session identifiers.
 type OwnedAddress struct {
-	MAC        string     `json:"mac"`
-	Interface  string     `json:"interface"`
-	VLAN       uint16     `json:"vlan"`
-	Address    netip.Addr `json:"address"`
-	ExpiresAt  time.Time  `json:"expires_at"`
-	BindingRef string     `json:"binding_ref"`
+	attachmentExpiry time.Time
+	MAC              string     `json:"mac"`
+	Interface        string     `json:"interface"`
+	VLAN             uint16     `json:"vlan"`
+	Address          netip.Addr `json:"address"`
+	ExpiresAt        time.Time  `json:"expires_at"`
+	BindingRef       string     `json:"binding_ref"`
 }
 
 // OwnershipRuleBits reserves a bounded rule identity in each connection mark.
@@ -103,6 +104,12 @@ func (compiler *Compiler) CompileOwnership(
 	if !identifier.MatchString(snapshot.Generation) {
 		return Ownership{}, errors.New("policy: invalid ownership binding generation")
 	}
+	projected, qualified, projectionErr := compiler.projectBindings(snapshot)
+	if projectionErr != nil {
+		return Ownership{}, projectionErr
+	}
+	compiler, snapshot = projected, qualified
+
 	result := OwnershipSnapshot{BaselineHash: compiler.hash, BindingGeneration: snapshot.Generation,
 		CompiledAt: now, ExpiresAt: snapshot.ObservedAt.Add(lease), Addresses: []OwnedAddress{}}
 	for _, record := range snapshot.Records {
@@ -127,8 +134,12 @@ func (compiler *Compiler) CompileOwnership(
 			if err != nil {
 				return Ownership{}, errors.New("policy: ownership episode encoding failed")
 			}
+			var expiry time.Time
+			if snapshot.LiveWAN != nil && inPrefixes(address.IP, snapshot.LiveWAN.Delegated[record.Interface]) {
+				expiry = time.Now().Add(snapshot.LiveWAN.Remaining())
+			}
 			result.Addresses = append(result.Addresses, OwnedAddress{
-				MAC: mac, Interface: record.Interface, VLAN: record.VLAN, Address: address.IP,
+				MAC: mac, Interface: record.Interface, VLAN: record.VLAN, Address: address.IP, attachmentExpiry: expiry,
 				ExpiresAt: earliest(snapshot.ObservedAt.Add(lease), record.AssociatedAt.Add(lease),
 					address.ObservedAt.Add(lease), address.ValidUntil), BindingRef: reference,
 			})
@@ -233,4 +244,21 @@ func (evidence *Ownership) UnmarshalJSON(_ []byte) error {
 		*evidence = Ownership{}
 	}
 	return errors.New("policy: ownership evidence cannot be deserialized")
+}
+
+// AttachmentRemaining bounds the kernel source and destination guards by
+// the shorter live delegation deadline. Directory permits retain their own
+// independent lease; refreshing physical placement never renews a permit.
+func (evidence Ownership) AttachmentRemaining(index int, utc time.Time) (time.Duration, error) {
+	remaining, err := evidence.Remaining(index, utc)
+	if err != nil {
+		return 0, err
+	}
+	if deadline := evidence.data.snapshot.Addresses[index].attachmentExpiry; !deadline.IsZero() {
+		remaining = min(remaining, time.Until(deadline))
+		if remaining <= 0 {
+			return 0, errors.New("policy: expired WAN attachment")
+		}
+	}
+	return remaining, nil
 }

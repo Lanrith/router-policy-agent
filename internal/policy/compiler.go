@@ -153,6 +153,12 @@ func (compiler *Compiler) CompileContext(ctx context.Context, input Input) (Cand
 	if !identifier.MatchString(input.Bindings.Generation) {
 		return Candidate{}, errors.New("policy: invalid binding generation")
 	}
+	projected, qualified, projectionErr := compiler.projectBindings(input.Bindings)
+	if projectionErr != nil {
+		return Candidate{}, projectionErr
+	}
+	compiler, input.Bindings = projected, qualified
+
 	bindings := map[string]binding.Record{}
 	for _, record := range input.Bindings.Records {
 		if err := ctx.Err(); err != nil {

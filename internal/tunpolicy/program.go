@@ -6,8 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/lanrith/router-policy-agent/internal/strictjson"
+	"github.com/lanrith/router-policy-agent/internal/wan"
 )
 
 var mutableSets = map[string]bool{
@@ -23,6 +26,17 @@ var mutableSets = map[string]bool{
 // The expected digest must be produced during build qualification, never learned
 // from the running router or reconstructed from its current data.
 func ProgramDigest(data []byte) (string, error) {
+	return programDigest(data, nil, false)
+}
+
+// ImageProgramDigest additionally requires every declared WAN object to be
+// empty and timed at image build. No prefix or address can be baked into it.
+func ImageProgramDigest(data []byte, contract *wan.Contract) (string, error) {
+	return programDigest(data, contract.Objects(), true)
+}
+
+func programDigest(data []byte, live map[string]string, initial bool) (string, error) {
+	missing := maps.Clone(live)
 	if len(data) == 0 || len(data) > 16<<20 {
 		return "", errors.New("tunpolicy: invalid program listing size")
 	}
@@ -51,7 +65,7 @@ func ProgramDigest(data []byte) (string, error) {
 				return "", errors.New("tunpolicy: unsupported program object")
 			}
 			delete(raw, "handle")
-			if kind == "set" {
+			if kind == "set" || kind == "map" {
 				var identity struct{ Family, Table, Name string }
 				for field, target := range map[string]*string{"family": &identity.Family, "table": &identity.Table, "name": &identity.Name} {
 					if err := json.Unmarshal(raw[field], target); err != nil {
@@ -59,7 +73,18 @@ func ProgramDigest(data []byte) (string, error) {
 					}
 				}
 				owned := identity.Family == "inet" && identity.Table == "lanrith" || identity.Family == "netdev" && identity.Table == "lanrith_identity"
-				if owned && mutableSets[identity.Name] {
+				if identity.Family == "inet" && identity.Table == "lanrith" && live[identity.Name] != "" {
+					var flags []string
+					var timeout int
+					if missing[identity.Name] != kind || json.Unmarshal(raw["flags"], &flags) != nil ||
+						!slices.Contains(flags, "timeout") || json.Unmarshal(raw["timeout"], &timeout) != nil ||
+						timeout != int(wan.Lifetime.Seconds()) || initial && raw["elem"] != nil {
+						return "", errors.New("tunpolicy: unexpected live WAN object schema")
+					}
+					delete(missing, identity.Name)
+					delete(raw, "elem")
+				}
+				if kind == "set" && owned && mutableSets[identity.Name] {
 					delete(raw, "elem")
 				}
 			}
@@ -92,6 +117,9 @@ func ProgramDigest(data []byte) (string, error) {
 			}
 		}
 		objects = append(objects, object)
+	}
+	if len(missing) != 0 {
+		return "", errors.New("tunpolicy: missing live WAN object")
 	}
 	if len(objects) == 0 {
 		return "", errors.New("tunpolicy: empty program listing")
