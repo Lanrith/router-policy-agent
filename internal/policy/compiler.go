@@ -331,7 +331,15 @@ func (compiler *Compiler) compileDevice(ctx context.Context, device Device, grou
 			if !input.Now.Before(expires) {
 				continue
 			}
-			for _, rawPeer := range rule.Peer.Addresses {
+			peers := rule.Peer.Addresses
+			zoneAccess := len(rule.Peer.Zones) != 0
+			if zoneAccess {
+				peers = compiler.zoneHosts(rule.Peer.Zones[0], placement)
+				if len(peers) == 0 {
+					return nil, "invalid_source_zone"
+				}
+			}
+			for _, rawPeer := range peers {
 				if ctx.Err() != nil {
 					return nil, "compilation_canceled"
 				}
@@ -340,7 +348,7 @@ func (compiler *Compiler) compileDevice(ctx context.Context, device Device, grou
 					return nil, "malformed_peer"
 				}
 				peer, err := resolveEndpoint(compiler.baseline, peerIP)
-				if err != nil || !edits.anchorPeer(group.ID, rule.ID, rawPeer, peerIP, peer.Real) {
+				if err != nil || (zoneAccess && peer.Real != peerIP) || !edits.anchorPeer(group.ID, rule.ID, rawPeer, peerIP, peer.Real) {
 					return nil, "unready_or_changed_alias"
 				}
 				for _, port := range rule.DestinationPorts {
@@ -360,6 +368,11 @@ func (compiler *Compiler) compileDevice(ctx context.Context, device Device, grou
 						flow := floorFlow{mac: device.MAC, placement: placement, rule: rule, incoming: record.Interface,
 							device: address.IP, peer: peer.Real, port: port}
 						if code := compiler.floor(flow); code != "" {
+							// A zone is intersected with ordered permissions and the protected
+							// floor. In particular its gateway must never become a peer.
+							if zoneAccess {
+								continue
+							}
 							return nil, code
 						}
 						grantExpiry := earliest(expires, input.Bindings.ObservedAt.Add(leaseDuration(compiler.baseline)),

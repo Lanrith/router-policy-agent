@@ -14,7 +14,7 @@ import (
 	"github.com/lanrith/router-policy-agent/internal/strictjson"
 )
 
-// Attribute is the group-only directory attribute carrying version-one policy.
+// Attribute is the group-only directory attribute carrying directory policy.
 const Attribute = "network_policy_v1"
 
 // AttributeLimit is the maximum group-policy JSON size in bytes.
@@ -63,9 +63,10 @@ type Document struct {
 	Rules         []Rule `json:"rules,omitempty"`
 }
 
-// Peer contains exact hosts. DNS expansion and subnet peers are not supported.
+// Peer selects exact hosts in version one or a router-defined source zone in version two.
 type Peer struct {
-	Addresses []string `json:"addresses"`
+	Addresses []string `json:"addresses,omitempty"`
+	Zones     []Role   `json:"zones,omitempty"`
 }
 
 // Rule defines one logical permit whose NAT variants retain scope and expiry.
@@ -113,7 +114,8 @@ func parseGroup(raw string, named bool) (Document, error) {
 	if named {
 		isRoleValid = validNetworkName(document.VLANRole)
 	}
-	if document.SchemaVersion != 1 || !isRoleValid {
+	zoneAccess := named && kind == "access" && document.SchemaVersion == 2
+	if (document.SchemaVersion != 1 && !zoneAccess) || !isRoleValid {
 		return Document{}, errors.New("policy: unsupported schema or role")
 	}
 	if kind == "placement" {
@@ -131,7 +133,7 @@ func parseGroup(raw string, named bool) (Document, error) {
 	}
 	seen := map[string]bool{}
 	for index, rule := range document.Rules {
-		if err := validateRule(rule, rawRules[index], document.Temporary); err != nil {
+		if err := validateRule(rule, rawRules[index], document.Temporary, zoneAccess); err != nil {
 			return Document{}, err
 		}
 		if seen[rule.ID] {
@@ -142,7 +144,7 @@ func parseGroup(raw string, named bool) (Document, error) {
 	return document, nil
 }
 
-func validateRule(rule Rule, raw json.RawMessage, isTemporary bool) error {
+func validateRule(rule Rule, raw json.RawMessage, isTemporary, zoneAccess bool) error {
 	required := []string{"id", "direction", "peer", "protocol", "destination_ports", "reason"}
 	if isTemporary {
 		required = append(required, "expires_at")
@@ -154,7 +156,14 @@ func validateRule(rule Rule, raw json.RawMessage, isTemporary bool) error {
 	if err := strictjson.Decode(raw, &object, AttributeLimit); err != nil {
 		return err
 	}
-	if err := strictjson.Object(object["peer"], []string{"addresses"}, nil, AttributeLimit); err != nil {
+	selector := "addresses"
+	if zoneAccess {
+		selector = "zones"
+		if rule.Direction != ToDevice || len(rule.Peer.Zones) != 1 || !validNetworkName(rule.Peer.Zones[0]) {
+			return errors.New("policy: expected one named source zone for device ingress")
+		}
+	}
+	if err := strictjson.Object(object["peer"], []string{selector}, nil, AttributeLimit); err != nil {
 		return err
 	}
 	if !identifier.MatchString(rule.ID) || !validText(rule.Reason, 512) {
@@ -166,7 +175,7 @@ func validateRule(rule Rule, raw json.RawMessage, isTemporary bool) error {
 	if rule.Protocol != "tcp" && rule.Protocol != "udp" {
 		return errors.New("policy: unsupported protocol")
 	}
-	if len(rule.Peer.Addresses) == 0 || len(rule.Peer.Addresses) > 8 {
+	if !zoneAccess && (len(rule.Peer.Addresses) == 0 || len(rule.Peer.Addresses) > 8) {
 		return errors.New("policy: peer count outside bounds")
 	}
 	if len(rule.DestinationPorts) == 0 || len(rule.DestinationPorts) > 16 {
