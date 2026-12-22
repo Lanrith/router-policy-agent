@@ -144,7 +144,20 @@ The group-only `network_policy_v1` attribute carries a JSON string. Policy uses 
 
 Version 1 accepts TCP/UDP with explicit destination ports and canonical `/32` or `/128` hosts. It rejects duplicate or unknown keys, subnet peers, names, mapped IPv6 addresses, multicast, loopback, link-local and documentation addresses. A temporary group sets `temporary: true` and supplies UTC `expires_at` on every rule. Its seven-day maximum starts at first validation and cannot slide through refresh or restart.
 
-Only Untrusted access groups are supported. Directory groups cannot grant either direction of a Security flow, including through NAT aliases. Guest and Assessment isolation, protected administration/service endpoints, retained blocks and router DNS/NTP policy remain independent restrictions. The router owns the baseline; directory attributes cannot modify its hooks, paths, quotas, translators or lifecycle. Application authentication and other network policies still apply.
+With a named network model, the same group attribute also accepts version 2
+access policies. Set `"schema_version": 2` and replace each rule's peer with
+`"peer": {"zones": ["trusted"]}` using the configured source network name.
+Use `to_device` and explicit TCP or UDP ports. Placement remains version 1.
+
+Each rule selects one source network with at most 256 total IPv4 addresses.
+IPv6 ranges are skipped. The compiler expands eligible IPv4 hosts into the
+existing exact grants. It excludes network and broadcast addresses on ordinary
+subnets and checks each host and port against protected endpoints, ordered
+permissions, binding lifetime and tuple limits. A missing or oversized source
+network denies the device. Directory policy cannot create an ordered permission.
+Before rollout, review previously unsupported version 2 groups for existing members.
+
+The legacy model supports only Untrusted access groups. Directory groups cannot grant either direction of a Security flow, including through NAT aliases. Guest and Assessment isolation, protected administration/service endpoints, retained blocks and router DNS/NTP policy remain independent restrictions. The router owns the baseline; directory attributes cannot modify its hooks, paths, quotas, translators or lifecycle. Application authentication and other network policies still apply.
 
 Recognized NAT64/NAT46 addresses resolve to the real host before protection checks. The compiler includes installed, eligible NAT64 encodings and ready approved NAT46 counterparts. Private targets never gain a well-known-prefix encoding. Reserved unready/unmapped aliases deny, and a changed alias cannot transfer an unchanged rule's permission to another host. Expansion does not create a map, route, listener or DNS record. A compiled representation alone is not proof that its translated packet path can be enforced.
 
