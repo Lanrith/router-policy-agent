@@ -146,7 +146,7 @@ func (cp *checkpoint) advance(data []byte, scope Scope, mono time.Time, discard 
 			return errGap
 		}
 		wall := time.UnixMicro(receipt).UTC()
-		item, err := decodeEntry(bytes.TrimSpace(line), scope, wall)
+		item, err := decodeEntry(bytes.TrimSpace(line), scope, wall, withholdSkew)
 		if err != nil {
 			return err
 		}

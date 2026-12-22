@@ -42,13 +42,12 @@ type CleanupScope uint8
 const (
 	// IdentityConnections retires the current published identity cohort.
 	IdentityConnections CleanupScope = iota + 1
-	// PolicyConnections retires all entries owned by this policy backend.
+	// PolicyConnections also retires directory-marked flows.
 	PolicyConnections
 )
 
 // Options supplies privileged local dependencies, never reader-controlled code.
-// Invalidate removes either the published identity cohort or all connections
-// carrying the fixed TUN policy marks. Neither operation grants permission.
+// Invalidate and Retire can remove only identity-labelled or directory-marked flows.
 type Options struct {
 	Retire     func(context.Context, []netip.Addr) error
 	Commit     func(context.Context, Batch) error
@@ -434,7 +433,7 @@ func (b *Backend) RefreshConfiguration(ctx context.Context, configuration policy
 	return nil
 }
 
-// ClearConfiguration closes startup and invalidates pre-start marked flows.
+// ClearConfiguration closes startup and invalidates pre-start agent-owned flows.
 func (b *Backend) ClearConfiguration(ctx context.Context) error {
 	if err := b.acquire(ctx); err != nil {
 		return err
