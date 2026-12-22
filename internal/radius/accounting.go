@@ -162,7 +162,7 @@ func Replay(data []byte, scope Scope, now time.Time) (Observation, error) {
 		if count > maximumEvents {
 			return Observation{}, errors.New("radius: event limit exceeded")
 		}
-		item, err := decodeEntry(bytes.TrimSuffix(line, []byte{'\n'}), scope, now)
+		item, err := decodeEntry(bytes.TrimSuffix(line, []byte{'\n'}), scope, now, rejectSkew)
 		if err != nil {
 			return Observation{}, err
 		}
@@ -205,7 +205,14 @@ func validScope(scope Scope) bool {
 	return true
 }
 
-func decodeEntry(data []byte, scope Scope, now time.Time) (event, error) {
+type skewHandling uint8
+
+const (
+	rejectSkew skewHandling = iota
+	withholdSkew
+)
+
+func decodeEntry(data []byte, scope Scope, now time.Time, handling skewHandling) (event, error) {
 	entry := make(map[string]json.RawMessage)
 	if err := strictjson.Decode(data, &entry, maximumEntry); err != nil {
 		return event{}, errors.New("radius: invalid journal entry")
@@ -240,7 +247,7 @@ func decodeEntry(data []byte, scope Scope, now time.Time) (event, error) {
 	if err := strictjson.Decode(payload, &raw, maximumEntry); err != nil {
 		return event{}, errors.New("radius: invalid accounting fields")
 	}
-	item, err := normalize(raw, scope, now)
+	item, err := normalize(raw, scope, now, handling)
 	if err != nil {
 		return event{}, err
 	}
@@ -252,7 +259,7 @@ func decodeEntry(data []byte, scope Scope, now time.Time) (event, error) {
 	return item, nil
 }
 
-func normalize(raw accountingEvent, scope Scope, now time.Time) (event, error) {
+func normalize(raw accountingEvent, scope Scope, now time.Time, handling skewHandling) (event, error) {
 	stringsToCheck := []string{raw.MAC, raw.NASSource, raw.NASReportedIPv4, raw.NASPort, raw.NASPortType,
 		raw.NASPortIDHex, raw.SessionIDHex, raw.Status, raw.EventTime, raw.DelaySeconds, raw.SessionSeconds,
 		raw.IPv4, raw.IPv6Addresses, raw.IPv6Prefixes, raw.InterfaceID, raw.VLANReportedHex}
@@ -299,15 +306,26 @@ func normalize(raw accountingEvent, scope Scope, now time.Time) (event, error) {
 		return event{}, errors.New("radius: invalid accounting receipt or delay")
 	}
 	original := time.Unix(raw.ReceivedAt-int64(delay), 0).UTC() // delay < positive int64 receipt.
+	unknownAge := raw.DelaySeconds == "" || raw.SessionSeconds == "" && raw.Status != "Start"
 	if raw.EventTime != "" && raw.DelaySeconds != "" {
 		stamp, err := eventTime(raw.EventTime)
 		// The NAS and receiver report whole seconds independently. Allow one
 		// tick of disagreement without advancing the delay-adjusted receipt.
 		latest := time.Unix(raw.ReceivedAt, 0).Add(time.Second)
-		if err != nil || stamp.After(latest) || !near(stamp, original) {
-			return event{}, errors.New("radius: inconsistent event timestamp")
+		if err != nil {
+			return event{}, err
 		}
-		if stamp.Before(original) {
+		if stamp.After(latest) || !near(stamp, original) {
+			if handling != withholdSkew {
+				return event{}, errors.New("radius: inconsistent event timestamp")
+			}
+			// A checkpoint will encounter this immutable record on every retry.
+			// Retain its claims as negative evidence for a full freshness window
+			// from local receipt. Neither the NAS clock nor delay can shorten it.
+			// Continue validating all fields before advancing the cursor.
+			unknownAge = true
+			original = time.Unix(raw.ReceivedAt, 0).UTC()
+		} else if stamp.Before(original) {
 			original = stamp
 		}
 	}
@@ -327,7 +345,7 @@ func normalize(raw accountingEvent, scope Scope, now time.Time) (event, error) {
 		return event{}, err
 	}
 	return event{
-		UnknownAge:   raw.DelaySeconds == "" || raw.SessionSeconds == "" && raw.Status != "Start",
+		UnknownAge:   unknownAge,
 		WallOriginal: original, MAC: mac, NAS: nas,
 		Key:    digest(scope.BootID, nas.String(), hex.EncodeToString(sessionID)),
 		Status: raw.Status, Original: original, Duration: duration, IP: ip, VLAN: vlan,

@@ -76,40 +76,56 @@ func (e *Executor) Commit(ctx context.Context, batch Batch) error {
 
 var emptyDelete = regexp.MustCompile(`^conntrack v[0-9]+(?:\.[0-9]+)* \(conntrack-tools\): 0 flow entries have been deleted\.\n$`)
 
-// Invalidate deletes labelled identity connections in one scan per family.
-// Startup additionally deletes the fixed policy marks. The cleanup label has
-// no access meaning; neither unrelated entries nor conntrack zones are touched.
+// Invalidate withdraws identity-labelled connections and, on policy shutdown,
+// directory grants. Owner and transit marks describe forwarding paths shared
+// with independent applications. Neither mark proves ownership by the agent.
 func (e *Executor) Invalidate(ctx context.Context, scope CleanupScope) error {
 	if ctx == nil || (scope != IdentityConnections && scope != PolicyConnections) {
 		return errors.New("tunpolicy: invalid cleanup request")
 	}
+
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	// conntrack-tools 1.4.8 batch mode crashes on label filters. Use two fixed
-	// invocations, independent of the number of current endpoints. A successful
-	// empty delete exits 1; accept only its exact zero-result diagnostic.
 	for _, family := range []string{"ipv4", "ipv6"} {
-		output, diagnostic, err := run(ctx, e.conntrack, "", "-D", "-f", family, "--label", "lanrith-identity")
-		if err != nil {
+		if err := e.deleteOwned(ctx, family, scope, netip.Addr{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteOwned is the only conntrack deletion path. Every operation requires
+// an explicit ownership selector in the default zone. Endpoint filters can
+// only narrow that scope. conntrack-tools 1.4.8 crashes on batched labels.
+func (e *Executor) deleteOwned(ctx context.Context, family string, scope CleanupScope, endpoint netip.Addr) error {
+	selectors := [][2]string{{"--label", "lanrith-identity"}}
+	if scope == PolicyConnections {
+		selectors = append(selectors, [2]string{"--mark", "0x4c520002"})
+	}
+	fields := []string{""}
+	if endpoint.IsValid() {
+		fields = []string{"--orig-src", "--orig-dst", "--reply-src", "--reply-dst"}
+	}
+	for _, selector := range selectors {
+		for _, field := range fields {
+			args := []string{"-D", "-f", family, "--zone", "0", selector[0], selector[1]}
+			if field != "" {
+				args = append(args, field, endpoint.String())
+			}
+			output, diagnostic, err := run(ctx, e.conntrack, "", args...)
+			if err == nil {
+				continue
+			}
+
+			// Empty deletes exit 1. Only the exact zero-result diagnostic is safe.
 			var failure *exec.ExitError
-			empty := errors.As(err, &failure) && failure.ExitCode() == 1 && output == "" &&
-				emptyDelete.MatchString(diagnostic)
-			if !empty || ctx.Err() != nil {
+			if !errors.As(err, &failure) || failure.ExitCode() != 1 || output != "" ||
+				!emptyDelete.MatchString(diagnostic) || ctx.Err() != nil {
 				return err
 			}
 		}
 	}
-	if scope == IdentityConnections {
-		return nil
-	}
-	var commands strings.Builder
-	for _, family := range []string{"ipv4", "ipv6"} {
-		for _, mark := range []string{"0x4c520001", "0x4c520002", "0x4c520003"} {
-			fmt.Fprintf(&commands, "-D -f %s --mark %s\n", family, mark)
-		}
-	}
-	_, _, err := run(ctx, e.conntrack, commands.String(), "-R", "-")
-	return err
+	return ctx.Err()
 }
 
 type limitedBuffer struct{ bytes.Buffer }
@@ -205,25 +221,27 @@ func (e *Executor) Observe(ctx context.Context, expected string) (int, error) {
 	return count, ctx.Err()
 }
 
-// Retire deletes exact endpoints only. Use the fixed batch grammar with typed
-// IP literals, no labels, and no command or argument supplied by a reader.
+// Retire narrows cleanup to managed flows involving the changed endpoints.
 func (e *Executor) Retire(ctx context.Context, addresses []netip.Addr) error {
 	if ctx == nil || len(addresses) == 0 || len(addresses) > 4*maximumElements {
 		return errors.New("tunpolicy: invalid retirement scope")
 	}
-	var commands strings.Builder
 	for _, ip := range addresses {
 		if !ip.IsGlobalUnicast() || ip.Is4In6() || ip.Zone() != "" {
 			return errors.New("tunpolicy: invalid retirement address")
 		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for _, ip := range addresses {
 		family := "ipv6"
 		if ip.Is4() {
 			family = "ipv4"
 		}
-		for _, field := range []string{"--orig-src", "--orig-dst", "--reply-src", "--reply-dst"} {
-			fmt.Fprintf(&commands, "-D -f %s %s %s\n", family, field, ip)
+		if err := e.deleteOwned(ctx, family, PolicyConnections, ip); err != nil {
+			return err
 		}
 	}
-	_, _, err := run(ctx, e.conntrack, commands.String(), "-R", "-")
-	return err
+	return nil
 }

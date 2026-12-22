@@ -299,3 +299,134 @@ func TestCheckpointTimestampRoundingAcrossPages(t *testing.T) {
 		t.Fatalf("rounded Stop failed to retire just the original session: %+v", remaining)
 	}
 }
+
+func TestCheckpointWithholdsSkewedEvidenceAndContinues(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, status string
+		skew         int64
+	}{
+		{"future interim", "Interim-Update", 4},
+		{"past interim", "Interim-Update", -10},
+		{"future start", "Start", 4},
+		{"future stop", "Stop", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cp := newCheckpoint("clock-step")
+			mono := time.Unix(1010, 0).UTC()
+			wall := fixtureTime().Add(10 * time.Second)
+			offset := wall.Add(-1010 * time.Second)
+			skewed := fixtureEvent(tc.status, 4)
+			skewed.EventTime = time.Unix(skewed.ReceivedAt+tc.skew, 0).UTC().Format("Jan _2 2006 15:04:05 MST")
+			var page []byte
+			if tc.status == "Start" {
+				skewed.SessionSeconds = "0"
+			} else {
+				page = journalRecord(t, fixtureEvent("Start", 0), 0)
+			}
+			page = append(page, journalRecord(t, skewed, 4)...)
+			other := fixtureEvent("Start", 5)
+			other.SessionSeconds, other.MAC, other.SessionIDHex, other.IPv4 = "0", "02AABBCCDDEF", "abcd", "192.0.2.81"
+			anchor := journalRecord(t, other, 5)
+			page = append(page, anchor...)
+
+			if err := cp.advance(page, fixtureScope(), mono, false); err != nil {
+				t.Fatal(err)
+			}
+			got := cp.observe(wall, offset)
+			if len(got.Sessions) != 1 || got.Sessions[0].IPv4.String() != other.IPv4 {
+				t.Fatalf("only the unrelated session should qualify: %+v", got)
+			}
+			if cp.Cursor != "fixture-entry-5" {
+				t.Fatal("cursor stalled", cp.Cursor)
+			}
+
+			next := append(slices.Clone(anchor), journalRecord(t, fixtureEvent("Interim-Update", 8), 8)...)
+			if err := cp.advance(next, fixtureScope(), mono, false); err != nil {
+				t.Fatal(err)
+			}
+			got = cp.observe(wall, offset)
+			want := 1
+			if tc.status == "Interim-Update" {
+				want = 2
+			}
+			if len(got.Sessions) != want {
+				t.Fatalf("valid follow-up must still require a trusted Start and no Stop: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCheckpointSkewDoesNotExcuseInvalidEvidence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		corrupt func(*accountingEvent)
+	}{
+		{"malformed time", func(r *accountingEvent) { r.EventTime = "invalid" }},
+		{"invalid address", func(r *accountingEvent) { r.IPv4 = "invalid" }},
+		{"wrong NAS", func(r *accountingEvent) { r.NASReportedIPv4 = "192.0.2.100" }},
+		{"invalid VLAN", func(r *accountingEvent) { r.VLANReportedHex = "zz" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cp := newCheckpoint("invalid")
+			item := fixtureEvent("Start", 0)
+			item.EventTime = strconv.FormatInt(item.ReceivedAt+4, 10)
+			tc.corrupt(&item)
+
+			err := cp.advance(journalRecord(t, item, 0), fixtureScope(), time.Unix(1001, 0), false)
+			if err == nil || cp.Cursor != "" || len(cp.States) != 0 {
+				t.Fatalf("invalid evidence advanced checkpoint: %v", err)
+			}
+		})
+	}
+}
+
+func TestSkewedAddressClaimSurvivesCheckpointRestart(t *testing.T) {
+	t.Parallel()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := root.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	uid, err := effectiveOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The same address is also claimed by an untrusted session. A large
+	// reported delay must not age the conflicting claim out of the window.
+	cp := newCheckpoint("conflict")
+	mono := time.Unix(1010, 0).UTC()
+	start := journalRecord(t, fixtureEvent("Start", 0), 0)
+	skewed := fixtureEvent("Interim-Update", 4)
+	skewed.MAC, skewed.SessionIDHex = "02AABBCCDDEF", "abcd"
+	skewed.EventTime = strconv.FormatInt(skewed.ReceivedAt+4, 10)
+	skewed.DelaySeconds = "120"
+	anchor := journalRecord(t, skewed, 4)
+	if err := cp.advance(append(start, anchor...), fixtureScope(), mono, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.save(t.Context(), root, uid); err != nil {
+		t.Fatal(err)
+	}
+
+	resumed, err := readCheckpoint(t.Context(), root, uid, "conflict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resumed.advance(anchor, fixtureScope(), mono, false); err != nil {
+		t.Fatal(err)
+	}
+
+	got := resumed.observe(fixtureTime().Add(10*time.Second), fixtureTime().Add(-1000*time.Second))
+	if !got.DuplicateClaim || len(got.Sessions) != 0 || resumed.Cursor != "fixture-entry-4" {
+		t.Fatalf("lost the conflicting claim or failed to resume: %+v", got)
+	}
+}

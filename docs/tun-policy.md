@@ -20,9 +20,33 @@ not read owner YAML or compile an access program at startup.
 Set publication preserves the directory and ownership evidence deadlines. A grant
 belongs to the same association/address ownership episode that produced it. A
 replacement binding cannot inherit the previous owner's grant. Revocation and
-shutdown clear permission and delete labelled connections; an unrelated connection
-is outside that cleanup scope. Program drift prevents positive writes while still
-allowing permission removal.
+shutdown clear permission before retiring connections. Program drift prevents
+positive writes while still allowing permission removal.
+
+## Connection ownership
+
+All connection deletions are confined to zone zero. Identity withdrawal selects
+the reserved `lanrith-identity` label. Startup and recovery also retire flows
+marked for directory grants (`0x4c520002`). Address changes narrow these same
+selectors to an exact endpoint in either direction. The owner mark
+(`0x4c520001`), translator transit mark (`0x4c520003`) and an IP address alone
+never authorize deletion. A translated leg carrying the identity label is
+still subject to withdrawal. Cleanup failure stops republication without
+retrying with a wider filter.
+
+The startup gate still protects forwarding during policy transitions. Retaining
+connection state does not grant permission to send a packet.
+
+## Accounting recovery
+
+The incremental collector treats a well-formed NAS timestamp outside the allowed
+clock window as uncertain evidence. It checks provenance and all fields before
+advancing the journal cursor. A skewed Start cannot establish a binding, a skewed
+interim withholds that session, and a Stop still retires it. A valid follow-up
+requires the usual Start and duration checks. Malformed events still fail
+collection. Standalone history replay retains strict timestamp validation.
+
+## Startup and qualification
 
 Startup restores deny-only history and waits for a fresh binding publication before
 reporting readiness to systemd. An explicitly incomplete publication keeps access
