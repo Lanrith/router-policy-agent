@@ -41,6 +41,13 @@ binding. A new Start, replacement, dispute, Stop or uncertain suffix needs a
 new computation. Crossing an unchanged suffix cannot move a proposal's
 original observation or extend its deadline.
 
+A locked progress file can indicate a receipt being appended. Only lock
+contention permits a retry. Each attempt reopens the file, authenticates
+the origin and checks the latest position. Both sides share a retry window
+of at most 25 ms within the original 100 ms proof budget. The earlier
+route or proposal guard can shorten both limits. A changed suffix, an
+inconsistent counter or an unavailable authority cannot confirm continuity.
+
 A complete directory frame carries both start and completion on the wall
 and suspend-aware clocks. The health fields directory_started_ms and
 directory_completed_ms report these observed UTC times. last_directory_ms

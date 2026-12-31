@@ -1,6 +1,8 @@
+mod receipt;
+
 use crate::{
-    COLLECTOR, Failure, HELPER, MAX_BATCH, MAX_CONFIG, READER, RECONCILER, Result,
-    collector::Fence, event, identity, read, service,
+    COLLECTOR, Failure, HELPER, MAX_BATCH, MAX_CONFIG, READER, RECONCILER, Result, event, identity,
+    read, service,
 };
 use clap::{Parser, Subcommand};
 use linux::{
@@ -108,44 +110,13 @@ impl Proof {
                 return Err(Error::Link);
             }
         }
-        let position = &request.position;
-        // A concurrent append briefly truncates the locked high-water
-        // file. Reopen and authenticate the position after that write,
-        // without ever holding a lock across a commit. No retry can move
-        // the proposal's original deadline or delay the producer.
-        let until =
-            clock::boot_ms().saturating_add(4.min(self.profile.timing().withdrawal_ms / 16));
-        let head = loop {
-            match position.high_water(Path::new("/run/lanrith-radius")) {
-                Ok(value) => break value,
-                Err(evidence::radius::JournalError::Busy) if clock::boot_ms() < until => {
-                    std::thread::sleep(Duration::from_micros(150));
-                }
-                Err(evidence::radius::JournalError::Busy) => return Err(Error::Superseded),
-                Err(_) => return Err(Error::Generation),
-            }
-        };
-        if head > position.cursor {
-            // The writer has no permission to read the journal payload.
-            // Ask its separately authenticated collector for proof that
-            // the intervening events preserved all live session identities.
-            let proof: Fence = tokio::runtime::Handle::current()
-                .block_on(ipc::request(
-                    ipc::CONTINUITY,
-                    self.collector,
-                    position,
-                    512,
-                    512,
-                    Duration::from_millis(100),
-                ))
-                .map_err(|_| Error::Generation)?;
-            if !matches!(proof, Fence::Unchanged(p) if p.epoch == position.epoch && p.cursor >= head)
-            {
-                // The producer advanced during this proposal. The old
-                // guard predates that receipt and is never extended here.
-                return Err(Error::Superseded);
-            }
-        }
+        receipt::check(
+            &request.position,
+            self.collector,
+            self.profile,
+            request.anchor,
+            routes.sampled,
+        )?;
         // The reader fences all previous observations before submitting
         // the next complete read. No directory contents cross this boundary.
         if !crate::reader::receipt::current(self.reader, &request.directory_receipt)

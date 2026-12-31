@@ -140,6 +140,12 @@ fn directory(path: &Path, owner: u32) -> Result<File, JournalError> {
 }
 
 fn high_water(mut file: &File) -> Result<(u64, u64), JournalError> {
+    // The caller owns the descriptor. Keep its lock until the caller has
+    // finished validating this exact generation of the journal.
+    flock(file, FlockOperation::NonBlockingLockShared).map_err(|err| match err {
+        rustix::io::Errno::AGAIN => JournalError::Busy,
+        _ => JournalError::Io,
+    })?;
     if file.metadata().map_err(|_| JournalError::Io)?.len() > 128 {
         return Err(JournalError::Progress);
     }
@@ -218,7 +224,6 @@ impl Position {
             auth.service_uid,
             Some((auth.evidence_gid, auth.device, auth.progress_inode)),
         )?;
-        flock(&progress, FlockOperation::NonBlockingLockShared).map_err(|_| JournalError::Busy)?;
         let head = high_water(&progress)?.0;
         if head < self.cursor {
             return Err(JournalError::Progress);
@@ -301,7 +306,6 @@ impl Journal {
         let owned =
             |key, inode, gid| regular(&dir, key, auth.service_uid, Some((gid, auth.device, inode)));
         let progress = owned("progress", auth.progress_inode, auth.evidence_gid)?;
-        flock(&progress, FlockOperation::NonBlockingLockShared).map_err(|_| JournalError::Busy)?;
         let (cursor, end) = high_water(&progress)?;
         let slot = |segment: u64| {
             if segment.is_multiple_of(2) {
@@ -515,6 +519,16 @@ mod tests {
         journal.read(path, uid, now).unwrap();
         let checkpoint = journal.checkpoint().unwrap().clone();
         assert_eq!(checkpoint.cursor, 1);
+        let writer = File::open(path.join("progress")).unwrap();
+        flock(&writer, FlockOperation::NonBlockingLockExclusive).unwrap();
+        assert!(matches!(
+            journal.read(path, uid, now),
+            Err(JournalError::Busy)
+        ));
+        assert!(journal.checkpoint().is_err());
+        drop(writer);
+        journal.read(path, uid, now).unwrap();
+        assert_eq!(journal.checkpoint().unwrap(), &checkpoint);
         let mut warm = Journal::at(path, "boot", uid, 0, Some(checkpoint.clone())).unwrap();
         warm.read(path, uid, now).unwrap();
         assert_eq!(*warm.checkpoint().unwrap(), checkpoint);

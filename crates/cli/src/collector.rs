@@ -140,6 +140,7 @@ fn evidence(
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Fence {
     Unchanged(Position),
+    Busy {},
     Superseded {},
 }
 
@@ -180,7 +181,8 @@ impl Continuity {
                 Ok(replay) if replay.unchanged_since(&position) => {
                     Fence::Unchanged(Position::from(journal.checkpoint()?))
                 }
-                Ok(_) | Err(JournalError::Busy) => Fence::Superseded {},
+                Ok(_) => Fence::Superseded {},
+                Err(JournalError::Busy) => Fence::Busy {},
                 Err(error) => return Err(error.into()),
             };
             let _ = ipc::send(&mut client, &current, 512, budget).await;
@@ -282,6 +284,7 @@ pub async fn start(options: Options) -> Result<()> {
 fn receipt_fence_is_a_strict_object_in_both_directions() {
     use policy::strict::decode;
     for reply in [
+        Fence::Busy {},
         Fence::Superseded {},
         Fence::Unchanged(Position {
             epoch: "test".into(),
@@ -295,6 +298,8 @@ fn receipt_fence_is_a_strict_object_in_both_directions() {
         "null",
         "{}",
         r#"{"unchanged":null}"#,
+        r#"{"busy":null}"#,
+        r#"{"busy":{"cursor":1}}"#,
         r#"{"superseded":{"extra":3}}"#,
     ] {
         assert!(decode::<Fence>(bytes.as_bytes(), 512).is_err());
