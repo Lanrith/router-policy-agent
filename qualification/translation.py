@@ -4,7 +4,7 @@ import json
 import socket
 
 from qualification import kernel as k
-from qualification.network import endpoint, probe, require, run, topology
+from qualification.network import ask, mac, ip, endpoint, probe, require, run, topology
 
 PUBLIC = "203.0.113.44"
 WAN = "lan1"
@@ -60,6 +60,7 @@ def grant(port, peer="internet", version=4, direction="to_device"):
 
 def config():
     site = k.site()
+    site["topology"]["networks"][0]["subnet_id"] = 22
     site["topology"]["networks"][1] = {
         "link": dict(k.link(1), network=HOME, interface=HOME, parent=HOME),
         "prefixes": [k.prefix(2, v) for v in (4, 6)],
@@ -80,6 +81,57 @@ def check_mapping(peers, origin, port, ok, source):
         destination=0,
         delivered_port=444 if port == 8445 else 443,
     )
+
+
+def delegation(peers):
+    # Keep both prefixes routable so that dynamic policy, not a broken
+    # return route, has to prevent reuse of the former delegated address.
+    networks = ["2001:db8:3700:16::", "2001:db8:4200:16::"]
+    pools = ["2001:db8:3700::/56", "2001:db8:4200::/56"]
+    grants = []
+    for network in networks:
+        target = network + "2"
+        ask(
+            peers[0], "ip", "-6", "addr", "add", target + "/64", "dev", "peer0", "nodad"
+        )
+        ask(peers[0], "listen", 6, target)
+        ip("-6", "addr", "add", network + "1/64", "dev", "lan0", "nodad")
+        ip(
+            "-6",
+            "neigh",
+            "replace",
+            target,
+            "lladdr",
+            mac(0),
+            "nud",
+            "permanent",
+            "dev",
+            "lan0",
+        )
+        item = k.grant(0, 6, direction="to_device", peer="internet")
+        item["endpoint"]["address"] = target
+        item["endpoint"]["location"]["network"]["prefix"] = network + "/64"
+        grants.append(item)
+
+    def selected(routes):
+        project(routes)
+        routes["generation"] = 100 + choice
+        routes["delegations"] = [{"network": "lan0", "pool": pools[choice]}]
+        routes["routes"].append(
+            {
+                "interface": "lan0",
+                "prefix": networks[choice] + "/64",
+                "class": {"network": "lan0"},
+            }
+        )
+
+    for choice in range(2):
+        k.publish(10 + choice, grants, selected)
+        for idx, network in enumerate(networks):
+            probe(peers, 1, 6, 9000, idx == choice, 0.22, 41200 + idx, network + "2")
+    k.publish(12, grants, project)
+    probe(peers, 1, 6, 9000, False, 0.22, 41201, networks[1] + "2")
+    print("T07 GUA prefix replacement and offline withdrawal", flush=True)
 
 
 def main():
@@ -113,6 +165,7 @@ def main():
                 probe(peers, 1, 6, 443, True, 0.35, 38011 + step)
             k.publish(9, [], project)
             probe(peers, 1, 6, 443, False, 0.35, 38013)
+            delegation(peers)
             for chain in ("fixture_in", "fixture_out", "tp_access"):
                 rules = json.loads(
                     run("nft", "-j", "list", "chain", "inet", "lanrith", chain)

@@ -50,6 +50,8 @@ pub struct Address {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<super::Delegation>,
     pub schema: u8,
     pub topology_generation: u64,
     pub before: Links,
@@ -241,6 +243,7 @@ impl Episodes {
                 row.state
             };
             if state == State::Current
+                && network.prefixes.iter().any(|n| n.contains(&row.address))
                 && let Ok(end) = row.observed.end(now, profile)
             {
                 next.insert(

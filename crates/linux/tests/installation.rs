@@ -61,6 +61,7 @@ fn fixture() -> (Installation, Routes, Publish) {
     for (name, index, prefix) in [("lan0", 2, "192.0.2.0/24"), ("lan1", 3, "198.51.100.0/24")] {
         networks.push(Network {
             link: link(name),
+            subnet_id: None,
             prefixes: vec![prefix.parse().unwrap()],
         });
         routes.push(Route {
@@ -92,6 +93,7 @@ fn fixture() -> (Installation, Routes, Publish) {
         migration: None,
     };
     let routes = Routes {
+        delegations: vec![],
         mappings: Vec::new(),
         schema: 1,
         topology_generation: 1,

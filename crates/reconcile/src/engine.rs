@@ -147,7 +147,7 @@ fn validate_binding(site: &Installation, binding: &Binding, checkpoint: &Checkpo
             .topology
             .networks
             .iter()
-            .any(|n| n.link == *link && n.prefixes.contains(prefix))
+            .any(|n| n.link == *link && n.admits(prefix))
         && site.topology.ports.iter().any(|p| {
             p.nas_id == binding.nas
                 && p.attachment == binding.attachment

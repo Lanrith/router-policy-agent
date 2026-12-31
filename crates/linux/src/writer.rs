@@ -157,7 +157,7 @@ impl Grant {
                 .topology
                 .networks
                 .iter()
-                .any(|n| n.link == *link && n.prefixes.contains(prefix))
+                .any(|n| n.link == *link && n.admits(prefix))
             && is_digest(&self.episode)
             && self.expires_ms.saturating_sub(now.utc_ms) <= site.timing.lifetime_ms
             && self.expires_boot_ms.saturating_sub(now.boot_ms) <= site.timing.lifetime_ms

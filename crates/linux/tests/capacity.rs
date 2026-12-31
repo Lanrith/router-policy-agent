@@ -44,6 +44,7 @@ fn site() -> Installation {
                 incarnation: 1,
                 vlan: 0,
             },
+            subnet_id: None,
             prefixes: vec![network.parse().unwrap()],
         })
         .to_vec();
@@ -70,6 +71,7 @@ fn site() -> Installation {
 
 fn routes(site: &Installation, now: Clock) -> Routes {
     let mut routes = Routes {
+        delegations: vec![],
         schema: 1,
         topology_generation: 1,
         generation: 1,

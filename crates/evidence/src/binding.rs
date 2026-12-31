@@ -1,5 +1,7 @@
 //! Join independently collected attachment and address observations with
 //! a live upstream session. No DHCP, ARP or NDP probes are generated.
+mod delegation;
+pub use delegation::Delegation;
 pub mod sample;
 use crate::{
     Mac, identifier,
@@ -21,6 +23,8 @@ use std::{
 pub struct Network {
     pub link: Attachment,
     pub prefixes: Vec<IpNet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -137,6 +141,7 @@ impl Topology {
             return Err(Issue::Topology);
         }
         let mut networks = BTreeMap::new();
+        let mut subnet_ids = BTreeSet::new();
         for network in &self.networks {
             let link = &network.link;
             if !identifier(&link.network)
@@ -146,7 +151,10 @@ impl Topology {
                 || link.parent.len() > 15
                 || link.incarnation == 0
                 || link.vlan > 4094
-                || network.prefixes.is_empty()
+                || (network.prefixes.is_empty() && network.subnet_id.is_none())
+                || network
+                    .subnet_id
+                    .is_some_and(|id| id >= (1_u64 << 61) || !subnet_ids.insert(id))
                 || network.prefixes.len() > 128
                 || network
                     .prefixes

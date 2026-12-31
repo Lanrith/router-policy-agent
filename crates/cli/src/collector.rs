@@ -90,14 +90,18 @@ fn evidence(
     let value = policy::strict::object(&raw, MAX_BATCH)?;
     let replay = journal.poll(Path::new(JOURNAL), clock::trusted(profile)?)?;
     let now = clock::trusted(profile)?;
-    let topology = site.topology.index()?;
+    let resolved;
+    let topology;
     let facts: Facts = if value["schema"] == 2 {
         let sample: Sample = serde_json::from_value(value).map_err(|_| Failure::Mismatch)?;
+        resolved = site.topology.resolve(&sample.delegations)?;
+        topology = resolved.index()?;
         if sample.before.sampled.boot_ms < anchor.boot_ms {
             anchor = sample.before.sampled;
         }
         episodes.correlate(&topology, sample, replay, now, profile)?
     } else {
+        topology = site.topology.index()?;
         serde_json::from_value(value).map_err(|_| Failure::Mismatch)?
     };
     let verified = binding::verify(&topology, &facts, replay, now, profile)?;

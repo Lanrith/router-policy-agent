@@ -50,6 +50,7 @@ fn site(capacity: usize) -> Installation {
             networks: ["devices", "home"]
                 .map(|name| Network {
                     link: link(name),
+                    subnet_id: None,
                     prefixes: vec![
                         if name == "home" {
                             "10.10.0.0/16"

@@ -55,6 +55,8 @@ pub struct Link {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Routes {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegations: Vec<evidence::binding::Delegation>,
     pub schema: u8,
     pub topology_generation: u64,
     pub generation: u64,
@@ -93,6 +95,10 @@ impl Routes {
             }
         }
         translation::validate(self, &seen)?;
+        let resolved = site
+            .topology
+            .resolve(&self.delegations)
+            .map_err(|_| Error::Contract)?;
         let mut ranges = BTreeMap::new();
         for route in &self.routes {
             let link = self
@@ -106,7 +112,7 @@ impl Routes {
             }
             match &route.class {
                 Class::Network(name) => {
-                    if !site.topology.networks.iter().any(|network| {
+                    if !resolved.networks.iter().any(|network| {
                         network.link.network == *name
                             && network.link.interface == route.interface
                             && network.link.incarnation == link.incarnation
@@ -117,7 +123,11 @@ impl Routes {
                 }
                 Class::Internet => {
                     if !self.wan_online
-                        || site.topology.networks.iter().any(|network| {
+                        || self.delegations.iter().any(|d| {
+                            let pool = IpNet::V6(d.pool);
+                            pool.contains(&route.prefix) || route.prefix.contains(&pool)
+                        })
+                        || resolved.networks.iter().any(|network| {
                             network.link.interface == route.interface
                                 || network
                                     .prefixes
@@ -144,7 +154,7 @@ impl Routes {
     }
 
     fn device(&self, grant: &Grant) -> Result<u32> {
-        let Location::Network { link, .. } = &grant.endpoint.location else {
+        let Location::Network { link, prefix, .. } = &grant.endpoint.location else {
             return Err(Error::Authority);
         };
         let interface = self
@@ -155,6 +165,7 @@ impl Routes {
             || link.incarnation != interface.incarnation
             || !self.routes.iter().any(|r| {
                 r.interface == link.interface
+                    && prefix.contains(&r.prefix)
                     && r.prefix.contains(&grant.endpoint.address)
                     && matches!(&r.class,Class::Network(name) if *name==link.network)
             })

@@ -72,6 +72,10 @@ if __name__ == "__main__":
             "runtime/policy/facts.py",
             "runtime/policy/leases.py",
             "runtime/policy/paths.py",
+            "runtime/policy/provider.py",
+            "runtime/network/wan_runtime.py",
+            "contracts/network/wan.py",
+            "runtime/metrics/query.py",
             "runtime/dhcp/kea_observer.py",
         ),
     )

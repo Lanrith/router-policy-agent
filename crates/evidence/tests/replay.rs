@@ -229,6 +229,7 @@ fn topology() -> Topology {
         generation: 4,
         networks: vec![Network {
             link,
+            subnet_id: None,
             prefixes: ["10.20.0.0/16", "fd20::/64"]
                 .map(|s| s.parse().unwrap())
                 .to_vec(),
@@ -400,6 +401,7 @@ fn live(time: u64) -> sample::Sample {
         });
     }
     sample::Sample {
+        delegations: vec![],
         schema: 2,
         topology_generation: 4,
         before: links.clone(),
@@ -636,4 +638,39 @@ fn t10_refused_admissions_are_visible_and_bounded_without_moving_authority() {
     assert!(!recent.valid(262));
     assert_eq!(stream.checkpoint().unwrap(), &checkpoint);
     assert_eq!(stream.sessions().count(), 1);
+}
+
+#[test]
+fn t04_t07_delegated_subnet_requires_both_the_configured_id_and_an_exact_host() {
+    let mut config = topology();
+    let mut lease = Delegation {
+        network: config.networks[0].link.network.clone(),
+        pool: "2001:db8:75::/56".parse().unwrap(),
+    };
+    assert!(config.resolve(&[lease.clone()]).is_err());
+    config.networks[0].subnet_id = Some(22);
+    let projected = config.resolve(&[lease.clone()]).unwrap();
+    let prefixes = &projected.networks[0].prefixes;
+    assert!(prefixes.contains(&"2001:db8:75:16::/64".parse().unwrap()));
+    assert!(!prefixes.contains(&"2001:db8:75:17::/64".parse().unwrap()));
+    let mut stream = replay(0);
+    admitted(&mut stream, 1, "admission", 100);
+    let mut facts = live(101);
+    let profile = Timing::default().validate(60_000).unwrap();
+    facts.addresses.clear();
+    let index = projected.index().unwrap();
+    let sample = sample::Episodes::default()
+        .correlate(&index, facts, &stream, now(102), profile)
+        .unwrap();
+    let observed = verify(&index, &sample, &stream, now(102), profile).unwrap();
+    assert!(observed.bindings.is_empty());
+    for invalid in [
+        "fd00::/56",
+        "2001:db8:75::/61",
+        "2001:db8:75::/65",
+        "2001:db8:75::11/56",
+    ] {
+        lease.pool = invalid.parse().unwrap();
+        assert!(config.resolve(&[lease.clone()]).is_err());
+    }
 }

@@ -60,6 +60,7 @@ impl Proof {
         let current: Routes =
             read(Path::new(ROUTES), MAX_CONFIG, Some(0), true).map_err(|_| Error::Contract)?;
         if current.generation != routes.generation
+            || current.delegations != routes.delegations
             || current.interfaces != routes.interfaces
             || current.routes != routes.routes
             || current.mappings != routes.mappings
