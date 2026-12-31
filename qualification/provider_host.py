@@ -19,6 +19,25 @@ def mounted(stack, *args):
     stack.callback(execute, "umount", args[-1])
 
 
+def role_modules(root):
+    # The parent intentionally starts with umask 077. Only the guest
+    # worker entry point and its installed journal module need to be
+    # readable after dropping credentials. Keep other inputs private.
+    harness = root / "qualification"
+    harness.chmod(0o711)
+    (harness / "roles.py").chmod(0o644)
+    public = root / "work"
+    for directory in ("usr", "lib", "lanrith"):
+        public.chmod(0o711)
+        public = public / directory
+    for package in ("lanrith", "runtime", "radius"):
+        public.chmod(0o755)
+        public = public / package
+    public.chmod(0o755)
+    for filename in ("__init__.py", "journal.py"):
+        (public / filename).chmod(0o644)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, required=True)
@@ -65,6 +84,7 @@ def main():
         for module in Path(__file__).parent.glob("*.py"):
             shutil.copyfile(module, root / "qualification" / module.name)
         shutil.copytree(args.fixture, root / "work", dirs_exist_ok=True)
+        role_modules(root)
         for name in (
             "reader",
             "collector",

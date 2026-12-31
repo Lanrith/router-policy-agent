@@ -104,6 +104,7 @@ class OfflineGuest(unittest.TestCase):
             info = os.fstat(fd)
             self.assertEqual(info.st_size, vm.STATE_BYTES)
             self.assertEqual(info.st_nlink, 0)
+            self.assertIn("memfd:policy-rollback", os.readlink(location))
             self.assertTrue(stat.S_ISREG(info.st_mode))
             if argv[0] == "mke2fs":
                 self.assertEqual(argv[-1], location)
@@ -112,6 +113,7 @@ class OfflineGuest(unittest.TestCase):
                 return None
             self.assertEqual(argv[0], "qemu-system-x86_64")
             self.assertEqual(argv[argv.index("-nic") + 1], "none")
+            self.assertTrue(argv[argv.index("-icount") + 1].endswith(",sleep=on"))
             self.assertEqual(argv.count("-drive"), 1)
             self.assertEqual(
                 argv[argv.index("-drive") + 1],

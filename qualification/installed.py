@@ -361,7 +361,7 @@ def test():
         "systemd guest required",
     )
     try:
-        with topology() as peers:
+        with diagnostics.watch_threads(), topology() as peers:
             boot(peers)
         print("POLICY_VM_PASS installed", flush=True)
     finally:

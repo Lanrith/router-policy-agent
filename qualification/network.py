@@ -401,7 +401,10 @@ def topology(count=2):
                 )
         Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
         Path("/proc/sys/net/ipv6/conf/all/forwarding").write_text("1")
-        yield peers
+        from qualification import roles
+
+        with roles.clients():
+            yield peers
     finally:
         for peer in peers:
             peer.terminate()

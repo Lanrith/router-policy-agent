@@ -13,6 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from qualification import roles
 from qualification.network import ask, endpoint, mac, probe, require, run, topology
 
 PREFIX = "/usr/bin/router-policy-"
@@ -300,15 +301,7 @@ def exact(stream, size):
 
 def request(path, message, uid):
     data = json.dumps(message, separators=(",", ":")).encode()
-    with socket.socket(socket.AF_UNIX) as stream:
-        stream.settimeout(4)
-        try:
-            os.setegid(GROUP)
-            os.seteuid(uid)
-            stream.connect(str(path))
-        finally:
-            os.seteuid(0)
-            os.setegid(0)
+    with roles.connect(path, uid, GROUP) as stream:
         stream.sendall(struct.pack("!4sI", b"LRP1", len(data)) + data)
         stream.shutdown(socket.SHUT_WR)
         magic, size = struct.unpack("!4sI", exact(stream, 8))

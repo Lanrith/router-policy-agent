@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import os
 import pwd
 import socket
 import struct
@@ -13,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from qualification import kernel as k
+from qualification import roles
 from qualification.network import endpoint, mac, probe, require, run, topology
 
 DIRECTORY = "/run/router-policy-reconcile/directory.sock"
@@ -145,15 +145,11 @@ def evidence_source():
 
     # The real journal files are owned by freerad, even when the test
     # generator starts as the lab's root PID.
+    append = roles.emitter(pwd.getpwnam("freerad").pw_uid, journal.ROOT.stat().st_gid)
+
     def emit(kind, payload=None):
-        try:
-            os.setegid(journal.ROOT.stat().st_gid)
-            os.seteuid(pwd.getpwnam("freerad").pw_uid)
-            event = kind if payload is None else {kind: payload}
-            return journal.append("wired-switch", event, k.now()["utc_ms"])
-        finally:
-            os.seteuid(0)
-            os.setegid(0)
+        event = kind if payload is None else {kind: payload}
+        return append(event, k.now()["utc_ms"])
 
     return emit
 

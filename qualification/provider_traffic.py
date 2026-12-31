@@ -2,6 +2,9 @@
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Event
 
 from qualification import kernel as k
 from qualification import service
@@ -35,6 +38,18 @@ def sensor(peers, expected=True):
             ),
             flush=True,
         )
+        state = service.health()
+        counters = {
+            key: state[key]
+            for key in (
+                "failures",
+                "collection_age_ms",
+                "directory_age_ms",
+                "duration_ms",
+            )
+            if type(state.get(key)) is int
+        }
+        print(json.dumps({"control_health": counters}), flush=True)
         raise AssertionError("independent service")
 
 
@@ -45,7 +60,6 @@ class Evidence:
         self.emit = emit
         self.start = service.begin(emit, 1)
         self.renewed = self.start
-        self.next_sample = 0.0
         self.camera = {
             "admission_id": service.ID,
             "session_id": service.SESSION,
@@ -84,8 +98,6 @@ class Evidence:
         self.sample()
 
     def sample(self):
-        if time.monotonic() < self.next_sample:
-            return
         now = int(time.time())
         if now - self.renewed >= 20:
             for report, origin in [
@@ -98,21 +110,35 @@ class Evidence:
             self.renewed = now
         k.refresh()
         service.facts(additional=[("lan1", mac(1), SENSOR)])
-        self.next_sample = time.monotonic() + 0.095
+
+    @contextmanager
+    def continuous(self):
+        """A blocked provider edit must not also stop the owner and NAS clocks."""
+        stop = Event()
+
+        def sample():
+            while not stop.wait(0.095):
+                self.sample()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(sample)
+            try:
+                yield
+            finally:
+                stop.set()
+                job.result(timeout=6)
 
 
 class Monitor:
     """Bracket changes with probes on a continuous TCP connection and fresh tuples."""
 
-    def __init__(self, peers, attempts, evidence):
+    def __init__(self, peers, attempts):
         self.peers = peers
         self.attempts = attempts
-        self.evidence = evidence
         self.active = None
         self.independent = 0
 
     def observe(self, expected, monitor):
-        self.evidence.sample()
         before = k.now()
         source = self.active or next(self.attempts)
         token, replies = ask(

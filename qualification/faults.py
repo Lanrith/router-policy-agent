@@ -9,7 +9,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 
-from qualification import expiry
+from qualification import expiry, roles
 from qualification import kernel as k
 from qualification.network import probe, require, run, topology
 from qualification.service import evidence_source
@@ -47,15 +47,7 @@ def frozen(process):
 
 def queue(update):
     data = json.dumps({"publish": update}).encode()
-    sock = socket.socket(socket.AF_UNIX)
-    sock.settimeout(4)
-    try:
-        os.setegid(k.GROUP)
-        os.seteuid(k.USERS["reconcile"])
-        sock.connect(k.SOCK)
-    finally:
-        os.seteuid(0)
-        os.setegid(0)
+    sock = roles.connect(k.SOCK, k.USERS["reconcile"], k.GROUP)
     sock.sendall(struct.pack("!4sI", b"LRP1", len(data)) + data)
     sock.shutdown(socket.SHUT_WR)
     return sock

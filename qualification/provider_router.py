@@ -3,6 +3,7 @@
 import itertools
 import json
 import os
+import select
 import sys
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from qualification.network import (
     topology,
 )
 from qualification.oracle import Flow, Host, Lease, decide
-from qualification.provider_traffic import SENSOR, Evidence, Monitor
+from qualification.provider_traffic import SENSOR, Evidence, Monitor, sensor
 
 FIXTURE = Path("/run/provider")
 CAMERA = Host(endpoint(0, 4), "devices", "monitor")
@@ -62,16 +63,21 @@ def packet(peers, enabled, client=HOME, target=CAMERA, port=443, *, extra=False)
     )
 
 
-def action(name):
+def action(name, monitor):
     print("POLICY_FIXTURE_STEP " + name, flush=True)
+    # Keep checking the unrelated live flow during slow edits. Emptying
+    # the entire provider scope intentionally retires that flow as well.
+    if name != "empty_scope":
+        while not select.select([sys.stdin], [], [], 0.075)[0]:
+            sensor(monitor.peers)
+            monitor.independent += 1
     require(sys.stdin.readline().strip() == "done", ("provider edit failed", name))
 
 
 def observe(monitor, name, enabled, *, extra=False, invalid=0, inactive=0):
-    monitor.evidence.sample()
     edit = k.now()["utc_ms"]
     if name != "baseline":
-        action(name)
+        action(name, monitor)
     visible = k.now()["utc_ms"]
     state = monitor.wait(name, visible, enabled, extra, invalid, inactive)
     packet(monitor.peers, enabled)
@@ -126,8 +132,8 @@ def experiment(peers):
     before = differential.fingerprint()
     emit = service.evidence_source()
     with k.daemon("helper", "serve", k.SOCK), service.workers():
-        monitor = Monitor(peers, ATTEMPTS, Evidence(emit))
-        with k.daemon("reader", "serve"):
+        monitor = Monitor(peers, ATTEMPTS)
+        with Evidence(emit).continuous(), k.daemon("reader", "serve"):
             observe(monitor, "baseline", False)
             packet(peers, False, target=SPARE)
             observe(monitor, "add", True)

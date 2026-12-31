@@ -2,7 +2,9 @@
 
 import json
 import subprocess
+import threading
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,10 +37,31 @@ def report(error):
     print(json.dumps(summary(error)), flush=True)
 
 
+@contextmanager
+def watch_threads():
+    """Apply the same private failure format to every guest worker."""
+    previous = threading.excepthook
+    failed = threading.Event()
+
+    def background(args):
+        if not failed.is_set():
+            failed.set()
+            report(args.exc_value)
+
+    threading.excepthook = background
+    try:
+        yield
+        if failed.is_set():
+            raise AssertionError("background worker failed")
+    finally:
+        threading.excepthook = previous
+
+
 def checked_main(main):
     """Stop on the first failed check without forwarding private exception text."""
     try:
-        main()
+        with watch_threads():
+            main()
     except Exception as error:
         report(error)
         raise SystemExit(1) from error

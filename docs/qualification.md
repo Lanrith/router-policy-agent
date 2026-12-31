@@ -97,10 +97,16 @@ into private temporary storage. The advisory check uses public package
 metadata. The guests have no external network, shared host directory,
 TAP device or physical device. Each starts from a fresh initramfs
 containing the numbered test and synthetic owner inputs. Only `rollback`
-uses a disk. Its three kernels share one 48 MiB unlinked scratch file
-that disappears at the end of the run. The previous installation is
-represented by an inert profile. The signed prior boot slot still requires
-a separate image trial.
+uses a disk. Its three kernels share a 48 MiB ext4 volume backed by
+an anonymous memory file. QEMU sleeps while the idle guest waits for
+disk operations. The temporary volume disappears when the run ends.
+An inert profile represents the previous installation. The signed prior
+boot slot still requires a separate image trial.
+
+Each unprivileged synthetic client connects from a separate process with
+its assigned user and group. The controller and the concurrent owner
+sampler keep their own credentials throughout. A worker failure blocks a passing receipt.
+Failure summaries contain only a category and test source locations.
 
 The kernel and fault guests sample the actual element timers with
 independent, read-only libnftables contexts. They record the full interval
@@ -181,9 +187,10 @@ Keep `$WORK/providers` with the VM results. Provider-only runs have a
 partial overall status and individual fixture results. For source-only
 iteration use `make providers`, then `make samba` and `make authentik`
 with the same base and cache variables. Both routed fixtures check the
-baseline and 27 ordered edits. They collect change, visibility, read and
-inspection times alongside new TCP attempts and a second device's live
-UDP control. A completed edit is only a visibility bound for the local
+baseline and 27 ordered edits. Address, accounting and clock observations
+continue independently while the provider processes an edit. The tests
+collect change, visibility, read and inspection times alongside new TCP
+attempts and a second device's live UDP control. A completed edit is only a visibility bound for the local
 fixture. Use an independent observation of provider visibility on a real
 replicated installation.
 

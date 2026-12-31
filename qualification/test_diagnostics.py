@@ -81,3 +81,31 @@ class FailureTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["failure"], "assertion")
         self.assertNotIn("sensitive", out.getvalue())
         self.assertNotIn("private", out.getvalue())
+
+    def test_worker_failure_cannot_pass_or_print_private_input(self):
+        import io
+        import threading
+        from contextlib import redirect_stderr, redirect_stdout
+
+        from qualification.diagnostics import watch_threads
+
+        def sample():
+            raise PermissionError("private observation")
+
+        previous = threading.excepthook
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            redirect_stdout(out),
+            redirect_stderr(err),
+            self.assertRaises(AssertionError),
+            watch_threads(),
+        ):
+            job = threading.Thread(target=sample, name="private name")
+            job.start()
+            job.join(2)
+            self.assertFalse(job.is_alive())
+
+        self.assertIs(threading.excepthook, previous)
+        self.assertEqual(err.getvalue(), "")
+        self.assertNotIn("private", out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["failure"], "system")

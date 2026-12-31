@@ -334,7 +334,10 @@ def history_volume(suite):
         yield None
         return
 
-    with tempfile.TemporaryFile() as image:
+    # The guest still mounts and synchronizes an ext4 volume across three
+    # separate kernels. The backing bytes stay anonymous and never use a
+    # workstation disk chosen by TMPDIR.
+    with os.fdopen(os.memfd_create("policy-rollback"), "w+b") as image:
         fd = image.fileno()
         meta = os.fstat(fd)
         if not stat.S_ISREG(meta.st_mode) or meta.st_nlink or meta.st_size:
@@ -383,7 +386,9 @@ def boot(args, log, shift, phase, volume):
             "-m",
             "2048",
             "-icount",
-            f"shift={shift},sleep=off",
+            # While the guest waits for a disk flush, do not fast-forward
+            # past its IPC and kernel deadlines during a host I/O wait.
+            f"shift={shift},sleep=on" if phase else f"shift={shift},sleep=off",
             "-nodefaults",
             "-nic",
             "none",
@@ -422,17 +427,15 @@ def execute(args):
     inputs = prepare(args)
     inputs["files"] = overlay(args)
     inputs["suite"] = args.suite
-    # The combined NAS suite runs two FreeRADIUS servers, Kea, DNS,
-    # chronyd, four observers and both clients on a single emulated CPU.
-    # Keep the external NAS budget and the agent's W and L unchanged.
-    shift = (
-        1
-        if args.suite in ("access", "directory", "radius_matrix", "session_reuse")
-        else 2
-    )
+    # Full service stacks and synchronous disk updates share one emulated
+    # CPU. Record the test clock without changing any production deadlines.
+    integrated = {"access", "directory", "radius_matrix", "session_reuse", "rollback"}
+    shift = 1 if args.suite in integrated else 2
     inputs["clock"] = (
         f"TCG instruction counting, {1 << shift} ns per instruction. Functional tests only."
     )
+    if args.suite == "rollback":
+        inputs["clock"] += " Idle sleep enabled for the temporary volume."
     inputs["initrd_sha256"] = digest(work / "initrd")
     inputs["commit"] = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
