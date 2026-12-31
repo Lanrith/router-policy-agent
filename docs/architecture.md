@@ -1,3 +1,5 @@
+> **Historical Go documentation.** For the Rust implementation, start with the [current guide](../README.md) and [operator procedures](operations.md).
+
 # Architecture and activation gates
 
 ## Ownership

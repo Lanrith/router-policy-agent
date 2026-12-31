@@ -1,3 +1,5 @@
+> **Historical Go documentation.** For the Rust implementation, start with the [current guide](../README.md) and [operator procedures](operations.md).
+
 # Live WAN policy for the TUN backend
 
 A version 2 network model includes `live_wan` in the signed baseline. The
