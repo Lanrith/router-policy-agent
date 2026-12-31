@@ -55,7 +55,7 @@ if __name__ == "__main__":
     from lanrith.build.runtime_files import install_modules
     from lanrith.compiler.policy import additive_units
     from lanrith.compiler.firewall.additive import extension
-    from tests.support.policy.additive import site
+    from tests.support.policy.additive import preview, site
 
     normal = render.normalize(site())
     installed = additive_units.render(
@@ -107,6 +107,10 @@ if __name__ == "__main__":
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_text(contents)
 
+    config = args.output / "site/etc/router-policy-agent/agent-v1.json"
+    (args.output / "site/review.json").write_text(
+        json.dumps(preview(json.loads(config.read_bytes())))
+    )
     (args.output / "extension.nft").write_text(extension(["lan0", "lan1"]))
 
     (args.output / "access.nft").write_text(extension(["lan.1", "lan.22"]))

@@ -1,9 +1,11 @@
 //! Operator-supplied inventories are compared offline. They never become
 //! policy or mutate Lanrith. A preview binds the exact evidence and owner.
+mod admission;
 use crate::{
     compile::recompute,
     config::{Config, Mode, is_digest},
 };
+pub use admission::AdmissionReview;
 use evidence::{
     binding::Binding,
     digest,
@@ -22,14 +24,13 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 pub struct Scope {
     pub name: String,
-    pub unknown_account: String,
-    pub disabled_account: String,
-    pub invalid_assignment: String,
-    pub outage: String,
+    pub before_unknown_account: String,
+    pub before_disabled_account: String,
+    pub before_invalid_assignment: String,
+    pub before_outage: String,
     pub before_placement: String,
-    pub after_placement: String,
+    pub before_ordinary_access: String,
     pub before_rejection: String,
-    pub after_rejection: String,
     pub supplies_selector: bool,
     pub has_cache_proof: bool,
     pub distinguishes_rejection_causes: bool,
@@ -63,6 +64,7 @@ pub struct Case {
 pub struct Preview {
     pub schema: u8,
     pub inventory: Inventory,
+    pub admission: AdmissionReview,
     pub config: Config,
     pub now: Clock,
     pub directory_started_ms: u64,
@@ -156,14 +158,13 @@ impl Preview {
             || inventory.scopes.iter().any(|s| {
                 [
                     &s.name,
-                    &s.unknown_account,
-                    &s.disabled_account,
-                    &s.invalid_assignment,
-                    &s.outage,
+                    &s.before_unknown_account,
+                    &s.before_disabled_account,
+                    &s.before_invalid_assignment,
+                    &s.before_outage,
                     &s.before_placement,
-                    &s.after_placement,
+                    &s.before_ordinary_access,
                     &s.before_rejection,
-                    &s.after_rejection,
                 ]
                 .iter()
                 .any(|v| !identifier(v))
@@ -179,6 +180,7 @@ impl Preview {
         {
             return Err(Incomplete);
         }
+        let after = self.admission.describe(&site.topology, &inventory.scopes)?;
         let input = digest(&serde_json::to_vec(&self).map_err(|_| Incomplete)?);
         let snapshot = Snapshot::complete(
             site.issuer.clone(),
@@ -188,6 +190,24 @@ impl Preview {
             self.records,
         )
         .map_err(|_| Incomplete)?;
+        // Include dormant and previously ignored rules, even when no live
+        // binding is present in the operator's flow samples.
+        let mut warnings = Vec::new();
+        let mut risk_count = 0;
+        for group in &snapshot.records().groups {
+            if let Ok(document) = group.document.parse() {
+                for rule in document.rules() {
+                    let risks = rule.warnings();
+                    if !risks.is_empty() {
+                        risk_count += 1;
+                        if warnings.len() < 512 {
+                            warnings
+                                .push(json!({"group":group.id,"rule":rule.id(),"warnings":risks}));
+                        }
+                    }
+                }
+            }
+        }
         let (grants, report) = recompute(
             site,
             profile,
@@ -210,7 +230,8 @@ impl Preview {
             .collect();
         let mut preview = json!({
             "schema":1, "owner_revision":site.owner_revision,"input_sha256":input,
-            "inventory":inventory,"report":report,"cases":cases,"missing_selectors":missing_selectors,
+            "inventory":inventory,"admission_after":after, "report":report,
+            "risk_count":risk_count,"risks_truncated":warnings.len() < risk_count,"risks":warnings,"cases":cases,"missing_selectors":missing_selectors,
             "scope":"supplied_cases_only", "owner_rules_changed":false,
             "unsupported_paths":self.cases.iter().filter(|c|!c.path_verified).count(),
             "newly_reachable":cases.iter().filter(|v|v["newly_reachable"]==true).count()

@@ -18,12 +18,103 @@ def inspect(*command):
     return json.loads(subprocess.check_output(command))
 
 
+def review():
+    original = json.loads((SITE / "review.json").read_bytes())
+    path = Path("/run/review.json")
+    command = ["router-policy-check", "preview", path]
+    path.write_text(json.dumps(original))
+    report = inspect(*command)
+    require(inspect(*command) == report, "repeatable review")
+    require(
+        report["newly_reachable"] == 1 and report["owner_rules_changed"] is False,
+        "reachability",
+    )
+    after = report["admission_after"]
+    policies = {scope["name"]: scope for scope in after["scopes"]}
+    for name, admits in (
+        ("fixed", True),
+        ("wifi-guest", True),
+        ("camera", False),
+        ("wifi-camera", False),
+    ):
+        row = policies[name]
+        rejection = row["on_verified_reject"]
+        require(
+            rejection["disabled_account"] == ("accept_local" if admits else "reject"),
+            "reject action",
+        )
+        require(rejection["grant_eligible"] is False, "local admission supplies grants")
+        require(
+            ("disabled_account_can_join" in row["warnings"]) == admits,
+            "disabled-account risk",
+        )
+    require(
+        policies["wifi-guest"]["on_verified_reject"]["ordinary_networks_to_review"]
+        == ["devices"],
+        "local network",
+    )
+    require(after["ordinary_access"]["default"] == "deny", "baseline access")
+    require(
+        all(after["configured_services"]["devices"].values()),
+        "ordinary service preview",
+    )
+
+    # A broad but dormant rule is still an owner decision.
+    sample = original["records"]["groups"][0]
+    sample["members"] = []
+    sample["document"]["policy"] = json.dumps(
+        {
+            "schema_version": 3,
+            "rules": [
+                {
+                    "id": "wide",
+                    "direction": "to_device",
+                    "protocol": "all",
+                    "peer": {"internet": True},
+                    "reason": "migration fixture",
+                }
+            ],
+        }
+    )
+    for scope in original["inventory"]["scopes"]:
+        scope.update(supplies_selector=False, has_cache_proof=False)
+    path.write_text(json.dumps(original))
+    changed = inspect(*command)
+    require(changed["preview_sha256"] != report["preview_sha256"], "stale digest")
+    require(
+        changed["newly_reachable"] == 0 and changed["risk_count"] == 1, "dormant policy"
+    )
+    require(
+        set(changed["risks"][0]["warnings"]) == {"internet_ingress", "all_protocols"},
+        "missing risks",
+    )
+    require(len(changed["missing_selectors"]) == 4, "missing selectors")
+    require(
+        any(
+            "missing_fixed_port_proof" in scope["warnings"]
+            for scope in changed["admission_after"]["scopes"]
+        ),
+        "cache proof",
+    )
+    original["admission"]["scopes"]["fixed"]["networks"]["devices"] = 23
+    path.write_text(json.dumps(original))
+    require(
+        subprocess.run(command, capture_output=True).returncode != 0,
+        "mismatched VLAN accepted",
+    )
+    print(
+        "T10 T12 migration, local access, prior restrictions and dormant policy checks passed",
+        flush=True,
+    )
+
+
 def main():
     require(
         os.getpid() == 1 or os.environ.get("POLICY_ISOLATED_TEST") == "yes",
         "isolated suite only",
     )
     require(os.listdir("/sys/class/net") == ["lo"], "network isolation")
+    review()
     result = inspect("router-policy-check", "config", CONFIG)
     require(result["mode"] == "shadow", "mode")
     provider = inspect("router-policy-check", "provider", READER)

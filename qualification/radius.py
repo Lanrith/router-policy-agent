@@ -447,7 +447,10 @@ def main():
             login(policy, 8, 5, "Accept", 22)
             limited = login(policy, 9, 5, "Accept", 22)
             require("Session-Timeout = 1" in limited, "missing session limit")
-            require(journal()[-1]["event"]["admission"]["session_limit_s"] == 1, "missing session limit receipt")
+            require(
+                journal()[-1]["event"]["admission"]["session_limit_s"] == 1,
+                "missing session limit receipt",
+            )
             login(policy, 1, 6, "Accept")
             login(policy, 2, 5, "Reject")
             login(policy, 2, 6, "Accept")
@@ -482,7 +485,9 @@ def main():
         login(policy, 9, 5, "Reject")
         before = json.loads((JOURNAL / "cache").read_bytes())
         login(policy, 1, 5, "Accept", 22)
-        require(before == json.loads((JOURNAL / "cache").read_bytes()), "hit extended cache")
+        require(
+            before == json.loads((JOURNAL / "cache").read_bytes()), "hit extended cache"
+        )
         require(
             journal()[-1]["event"]["admission"]["source"] == "outage_cache",
             "missing outage receipt",
@@ -503,13 +508,19 @@ def main():
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 login(policy, 2, 5, "Reject")
                 login(policy, 1, 5, "Accept", 22)
-            require(not (JOURNAL / "cache-ready").stat().st_size, "cache loss not latched")
+            require(
+                not (JOURNAL / "cache-ready").stat().st_size, "cache loss not latched"
+            )
             cursor = len(journal())
             with (JOURNAL / "progress").open("rb") as held:
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 login(policy, 1, 5, "Accept", 22)
-                response = send(policy, "Acct-Status-Type = Accounting-On\n", kind="acct")
-                require(response.startswith("Accounting-Response"), "accounting blocked")
+                response = send(
+                    policy, "Acct-Status-Type = Accounting-On\n", kind="acct"
+                )
+                require(
+                    response.startswith("Accounting-Response"), "accounting blocked"
+                )
             require(not (JOURNAL / "ready").stat().st_size, "receipt loss not latched")
             require(len(journal()) == cursor, "writer skipped the lock")
         login(policy, 1, 5, "Reject")
