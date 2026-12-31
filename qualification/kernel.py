@@ -333,6 +333,15 @@ def grant(
     }
 
 
+def position():
+    return {
+        "epoch": json.loads(Path("/run/lanrith-radius/origin.json").read_bytes())[
+            "epoch"
+        ],
+        "cursor": int(Path("/run/lanrith-radius/progress").read_text().split()[0]),
+    }
+
+
 def proposal(generation, grants, project=None):
     sample = refresh(project)
     update = {
@@ -345,12 +354,7 @@ def proposal(generation, grants, project=None):
         },
         "anchor": sample,
         "directory_receipt": VERIFIED.read_text()[4:68],
-        "position": {
-            "epoch": json.loads(Path("/run/lanrith-radius/origin.json").read_bytes())[
-                "epoch"
-            ],
-            "cursor": int(Path("/run/lanrith-radius/progress").read_text().split()[0]),
-        },
+        "position": position(),
         "grants": grants,
     }
     return update

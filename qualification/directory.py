@@ -3,7 +3,6 @@
 import json
 import os
 import shutil
-import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -29,25 +28,6 @@ def credential(path, name):
     tmp.chmod(0o400)
     os.chown(tmp, k.USERS["reader"], k.GROUP)
     tmp.replace(target)
-
-
-@contextmanager
-def samples():
-    stop = threading.Event()
-
-    def refresh():
-        while not stop.wait(0.12):
-            k.refresh()
-            service.facts()
-
-    task = threading.Thread(target=refresh, daemon=True)
-    task.start()
-    try:
-        yield
-        require(task.is_alive(), "evidence producer")
-    finally:
-        stop.set()
-        task.join(2)
 
 
 def wait(peers, label, count, change=None, invalid=0):
@@ -202,5 +182,5 @@ def main():
         emit = service.evidence_source()
         with k.daemon("helper", "serve", k.SOCK), service.workers():
             service.begin(emit, 1)
-            with samples():
+            with service.samples():
                 exercise(path, peers)

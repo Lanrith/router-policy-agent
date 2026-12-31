@@ -429,7 +429,14 @@ def execute(args):
     inputs["suite"] = args.suite
     # Full service stacks and synchronous disk updates share one emulated
     # CPU. Record the test clock without changing any production deadlines.
-    integrated = {"access", "directory", "radius_matrix", "session_reuse", "rollback"}
+    integrated = {
+        "access",
+        "directory",
+        "radius_matrix",
+        "service",
+        "session_reuse",
+        "rollback",
+    }
     shift = 1 if args.suite in integrated else 2
     inputs["clock"] = (
         f"TCG instruction counting, {1 << shift} ns per instruction. Functional tests only."

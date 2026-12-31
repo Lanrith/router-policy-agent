@@ -113,3 +113,39 @@ class FixtureIsolation(unittest.TestCase):
             Evidence.continuous(SimpleNamespace(sample=failure)),
         ):
             self.assertTrue(started.wait(2))
+
+
+class ServiceSampling(unittest.TestCase):
+    def test_sampler_keeps_running_during_foreground_work_and_fails_closed(self):
+        from qualification import service
+
+        failed = threading.Event()
+
+        def stop():
+            failed.set()
+            raise OSError("sample unavailable")
+
+        with (
+            self.assertRaises(OSError),
+            patch.object(service, "refresh", side_effect=stop),
+            service.samples(),
+        ):
+            self.assertTrue(failed.wait(2))
+
+    def test_only_the_first_post_overload_connection_can_wait_for_a_slot(self):
+        from qualification import service
+
+        with (
+            patch.object(service, "refresh"),
+            patch.object(service, "health") as health,
+        ):
+            health.side_effect = [BlockingIOError(), {"ready": True}]
+            self.assertEqual(service.wait_for(bool, draining=True), {"ready": True})
+            for errors, draining, expected in [
+                ([BlockingIOError()], False, BlockingIOError),
+                ([{}, BlockingIOError()], True, BlockingIOError),
+                ([ConnectionRefusedError()], True, ConnectionRefusedError),
+            ]:
+                health.side_effect = errors
+                with self.assertRaises(expected):
+                    service.wait_for(bool, draining=draining)

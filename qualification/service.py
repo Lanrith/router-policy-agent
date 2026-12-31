@@ -8,8 +8,10 @@ import struct
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event, Lock
 
 from qualification import kernel as k
 from qualification import roles
@@ -134,6 +136,35 @@ def facts(sequence=1, *, additional=()):
     )
 
 
+_sampling = Lock()
+
+
+def refresh(sequence=1):
+    # A foreground readiness check can overlap the periodic sampler.
+    # Keep each sample ordered, including the temporary files it replaces.
+    with _sampling:
+        k.refresh()
+        facts(sequence)
+
+
+@contextmanager
+def samples():
+    """Model the owner's clock, route and lease sampler during slow CLI calls."""
+    stop = Event()
+
+    def produce():
+        while not stop.wait(0.12):
+            refresh()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(produce)
+        try:
+            yield
+        finally:
+            stop.set()
+            task.result(timeout=2)
+
+
 def evidence_source():
     sys.path.insert(0, "/work/usr/lib/lanrith")
     from lanrith.runtime.radius import journal
@@ -189,8 +220,7 @@ def begin(emit, sequence, *, nonce=ID[16:]):
             "session_s": 0,
         },
     )
-    facts(sequence)
-    k.refresh()
+    refresh(sequence)
     return started
 
 
@@ -198,13 +228,21 @@ def health():
     return k.request(STATUS, {"query": "health"}, 0)
 
 
-def wait_for(target, timeout=6):
+def wait_for(target, timeout=6, *, draining=False):
     end = time.monotonic() + timeout
     last = {}
     while time.monotonic() < end:
-        k.refresh()
-        facts()
-        last = health()
+        refresh()
+        try:
+            last = health()
+        except BlockingIOError:
+            # Closed clients stay in the listen queue until accepted.
+            # Only the post-overload check expects a full backlog.
+            if not draining:
+                raise
+            time.sleep(0.02)
+            continue
+        draining = False
         if target(last):
             return last
         time.sleep(0.08)
@@ -232,8 +270,7 @@ def pending(mode):
     if mode == "shadow":
         del cfg["installation"]["migration"]
     k.save(k.CONF / "agent-v1.json", cfg)
-    k.refresh()
-    facts(1)
+    refresh(1)
     return evidence_source()
 
 
@@ -369,8 +406,7 @@ def verify_ledger(peers, retired):
     end = time.monotonic() + 3
     failures = {}
     while time.monotonic() < end:
-        k.refresh()
-        facts()
+        refresh()
         view = json.loads(run(k.PREFIX + "status", "health"))
         category = view.get("flow_ledger_error", "unavailable")
         if category not in (
@@ -436,12 +472,8 @@ def interrupted_directory(peers):
     # A new complete read exists, but delivery to the reconciler is
     # stalled. Keep every other input fresh past the 2 s hard limit.
     # An earlier snapshot must never renew this installation.
-    first = time.monotonic()
     k.mark_verified("f" * 64)
-    while time.monotonic() < first + 2.01:
-        facts()
-        k.refresh()
-        time.sleep(0.08)
+    time.sleep(2.01)
     for version in (4, 6):
         probe(peers, 0, version, 9000, False)
     report = health()
@@ -482,8 +514,7 @@ def overload(peers):
     # Two addresses per group. The old group 2 is absent, group 1 stays
     # unchanged and the new groups exceed the 1,024 contribution budget.
     over = groups([(1, 9000), *((i, 9004) for i in range(3, 515))])
-    k.refresh()
-    facts()
+    refresh()
     with occupied_diagnostics():
         start = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         submit(over)
@@ -497,7 +528,8 @@ def overload(peers):
             h["reason"] == "capacity"
             and h["report"]["overflow"]
             and h["report"]["contributions"] == 2
-        )
+        ),
+        draining=True,
     )
     probe(peers, 0, 6, 9004, False, 0.12, 48221)
     probe(peers, 0, 6, 9000, True, 0.12, 48222)
@@ -536,7 +568,7 @@ def main():
         probe(peers, 0, 4, 9000, False)
 
         emit = pending("shadow")
-        with workers():
+        with samples(), workers():
             begin(emit, 1)
             directory()
             report = wait_for(
@@ -556,7 +588,11 @@ def main():
         print("T10 disabled and shadow isolation passed", flush=True)
 
         emit = pending("enforce")
-        with k.daemon("helper", "serve", k.SOCK) as writer, workers() as collector:
+        with (
+            k.daemon("helper", "serve", k.SOCK) as writer,
+            samples(),
+            workers() as collector,
+        ):
             directory()
             wait_for(
                 lambda s: (
@@ -576,12 +612,8 @@ def main():
             require(comparison() == expected, "shadow/enforce disagreement")
             # Same binding and advanced session age may cross an existing
             # proposal without lending its newer timestamp to that proposal.
-            proof = k.proposal(1, [])["position"]
-            end = time.monotonic() + 1.05
-            while time.monotonic() < end:
-                facts()
-                k.refresh()
-                time.sleep(0.08)
+            proof = k.position()
+            time.sleep(1.05)
             emit(
                 "interim",
                 {
