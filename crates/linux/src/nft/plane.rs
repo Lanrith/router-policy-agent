@@ -84,33 +84,36 @@ impl Routes {
             || self.generation == 0
             || self.routes.len() > 4096
             || self.interfaces.len() > 512
-            || now.check(self.sampled, profile).is_err()
-            || now.boot_ms - self.sampled.boot_ms >= site.timing.withdrawal_ms
             || self.interfaces.keys().any(|name| !guarded.contains(name))
         {
-            return Err(Error::Contract);
+            return Err(Error::RouteLayout);
+        }
+        now.check(self.sampled, profile)
+            .map_err(|_| Error::RouteClock)?;
+        if now.boot_ms - self.sampled.boot_ms >= site.timing.withdrawal_ms {
+            return Err(Error::RouteAge);
         }
         let mut seen = BTreeSet::new();
         for link in self.interfaces.values() {
             if link.index == 0 || link.incarnation == 0 || !seen.insert(link.index) {
-                return Err(Error::Contract);
+                return Err(Error::RouteLayout);
             }
         }
         translation::validate(self, &seen)?;
         let resolved = site
             .topology
             .resolve(&self.delegations)
-            .map_err(|_| Error::Contract)?;
+            .map_err(|_| Error::RouteLayout)?;
         let mut ranges = BTreeMap::new();
         for route in &self.routes {
             let link = self
                 .interfaces
                 .get(&route.interface)
-                .ok_or(Error::Contract)?;
+                .ok_or(Error::RouteLayout)?;
             let lo = route.prefix.network();
             let hi = route.prefix.broadcast();
             if lo != route.prefix.addr() || ranges.insert(lo, hi).is_some() {
-                return Err(Error::Contract);
+                return Err(Error::RouteLayout);
             }
             match &route.class {
                 Class::Network(name) => {
@@ -120,7 +123,7 @@ impl Routes {
                             && network.link.incarnation == link.incarnation
                             && network.prefixes.iter().any(|n| n.contains(&route.prefix))
                     }) {
-                        return Err(Error::Contract);
+                        return Err(Error::RouteLayout);
                     }
                 }
                 Class::Internet => {
@@ -137,7 +140,7 @@ impl Routes {
                                     .any(|n| n.contains(&lo) || route.prefix.contains(&n.addr()))
                         })
                     {
-                        return Err(Error::Contract);
+                        return Err(Error::RouteLayout);
                     }
                 }
                 Class::Routed => {}
@@ -148,7 +151,7 @@ impl Routes {
         let mut previous = None;
         for (start, end) in ranges {
             if previous.is_some_and(|last| last >= start) {
-                return Err(Error::Contract);
+                return Err(Error::RouteLayout);
             }
             previous = Some(end)
         }

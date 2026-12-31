@@ -141,7 +141,7 @@ impl Seal {
     pub fn inspect(&self) -> Result<u32> {
         let (generation, hash) = fingerprint()?;
         if hash != self.kernel_sha256 {
-            return Err(Error::Contract);
+            return Err(Error::Program);
         }
         Ok(generation)
     }

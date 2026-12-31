@@ -101,6 +101,22 @@ pub enum Error {
     Disabled,
     #[error("writer_contract")]
     Contract,
+    #[error("writer_program")]
+    Program,
+    #[error("writer_layout")]
+    Layout,
+    #[error("writer_route_record")]
+    RouteRecord,
+    #[error("writer_route_clock")]
+    RouteClock,
+    #[error("writer_route_age")]
+    RouteAge,
+    #[error("writer_route_layout")]
+    RouteLayout,
+    #[error("writer_link")]
+    Link,
+    #[error("writer_tracking_capacity")]
+    TrackingCapacity,
     #[error("writer_element_count")]
     ElementCount,
     #[error("writer_element_lifetime")]

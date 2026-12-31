@@ -264,9 +264,10 @@ management path to the guest.
   an installation. A single reader owns the publisher lock. The helper
   briefly shares a lock on the reader directory around the swap and final
   evidence checks. A reader with changed evidence closes admission to
-  another swap first. It can wait at most 10 ms or one eighth of W,
-  whichever is shorter, before replacing the receipt even if the helper
-  has frozen. The kernel guard remains on its original cutoff.
+  another swap first. Both lock attempts share the earliest of the
+  original read deadline, 100 ms after completion and one eighth of W
+  after completion. If the helper freezes, the reader still replaces
+  the receipt. The kernel guard remains on its original cutoff.
 
 The reconciler can skip a redundant publication early in a verified
 window. The journal, topology, issues, contributions and rule revisions
@@ -354,6 +355,14 @@ router-policy-status explain "$ONE_CASE"
   `flow_ledger_error` with a reason code, including `writer_generation`
   when publication overlaps the observation. Keep normal logs limited
   to reason codes and counts.
+* The helper reports failure categories without file contents or endpoint
+  identities. For `writer_route_record`, check publication and ownership
+  of the route observation. For `writer_route_clock` or `writer_route_age`,
+  check both timestamps and the sampler. For `writer_route_layout` or
+  `writer_link`, recheck the topology and interface identities. For
+  `writer_layout` or `writer_program`, verify the owner profile and the
+  installed rules. For `writer_tracking_capacity`, verify that the helper
+  can read the system connection limit.
 * Check `connection_tracking` for a current aggregate count, capacity,
   free slots, dynamic ceiling and reserve. A supported capacity means
   the configured limit fits. It makes no claim about workload headroom,

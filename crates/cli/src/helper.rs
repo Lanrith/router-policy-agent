@@ -62,7 +62,7 @@ impl Proof {
             occupancy::ensure_reserve()?;
         }
         let current: Routes =
-            read(Path::new(ROUTES), MAX_CONFIG, Some(0), true).map_err(|_| Error::Contract)?;
+            read(Path::new(ROUTES), MAX_CONFIG, Some(0), true).map_err(|_| Error::RouteRecord)?;
         if current.generation != routes.generation
             || current.delegations != routes.delegations
             || current.interfaces != routes.interfaces
@@ -96,9 +96,9 @@ impl Proof {
                 return Err(Error::Authority);
             }
             let value = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
-                .map_err(|_| Error::Contract)?;
+                .map_err(|_| Error::Link)?;
             if value.trim().parse::<u32>() != Ok(index) {
-                return Err(Error::Contract);
+                return Err(Error::Link);
             }
         }
         let position = &request.position;

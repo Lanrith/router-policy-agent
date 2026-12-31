@@ -197,7 +197,7 @@ impl Role {
                 || wire::string(&row.body, 1)? != self.table().name()
                 || wire::string(&row.body, 2)? != self.name(bank)
             {
-                return Err(Error::Contract);
+                return Err(Error::Layout);
             }
             for (_, data) in wire::fields(wire::get(&row.body, 3)?)? {
                 if result.len() >= self.capacity() {
@@ -262,11 +262,11 @@ pub(super) fn check_objects(rows: &[wire::Answer]) -> Result<()> {
             || (role.is_map() && wire::be32(data, 7)? != 4)
             || !seen.insert(name)
         {
-            return Err(Error::Contract);
+            return Err(Error::Layout);
         }
     }
     if seen.len() != expected.len() {
-        return Err(Error::Contract);
+        return Err(Error::Layout);
     }
     Ok(())
 }

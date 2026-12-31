@@ -119,7 +119,12 @@ async fn refresh(
     // collection time, less the qualified replica lag, still bounds L.
     let completed = clock::sample();
     if let Some(file) = progress {
-        file.advance(&snapshot, profile.timing().withdrawal_ms)?;
+        let until = receipt::cutoff(
+            completed.boot_ms,
+            anchor.boot_ms.saturating_add(site.timing.read_ms),
+            profile.timing().withdrawal_ms,
+        );
+        file.advance(&snapshot, until)?;
     }
     let now = clock::trusted(profile)?;
     if now.check(anchor, profile).is_err() || now.boot_ms - anchor.boot_ms > site.timing.read_ms {

@@ -82,6 +82,26 @@ pub(crate) fn activation(path: &Path, reader: u32) -> std::result::Result<File, 
     Ok(active)
 }
 
+// All waiting shares a single absolute limit. Neither scheduling delays
+// nor contention on the first lock can restart the budget on the second.
+pub(super) fn cutoff(completed: u64, read_limit: u64, withdrawal_ms: u64) -> u64 {
+    completed
+        .saturating_add(100.min(withdrawal_ms / 8))
+        .min(read_limit)
+}
+
+fn acquire(file: &File, until: u64, mut now: impl FnMut() -> u64) -> bool {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(TryLockError::WouldBlock) if now() < until => {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 struct Head {
     issuer: String,
     started_ms: u64,
@@ -108,20 +128,16 @@ impl Publisher {
         })
     }
 
-    pub(super) fn advance(&mut self, snapshot: &Snapshot, withdrawal_ms: u64) -> Result<()> {
+    pub(super) fn advance(&mut self, snapshot: &Snapshot, until: u64) -> Result<()> {
         // Close admission first. Allow one already-admitted swap to
         // finish on its original, pre-armed guard. If the helper stalls
         // or the gate cannot be taken, publish the new receipt anyway.
         // Its postcheck and the kernel window still fence the prior read.
-        let pending = self.file.try_lock().is_ok();
-        let until = clock::boot_ms().saturating_add(10.min(withdrawal_ms / 8));
-        if pending {
-            while let Err(TryLockError::WouldBlock) = self.active.try_lock() {
-                if clock::boot_ms() >= until {
-                    break;
-                }
-                std::thread::sleep(Duration::from_micros(100));
-            }
+        // An arriving helper can still hold its brief shared intent
+        // check. Retry that race as well. Once the reader owns intent,
+        // no other helper can start a swap while this one drains.
+        if acquire(&self.file, until, clock::boot_ms) {
+            acquire(&self.active, until, clock::boot_ms);
         }
         let result = self.write(snapshot);
         self.active
@@ -204,6 +220,53 @@ mod tests {
     }
 
     #[test]
+    fn t05_receipt_obeys_both_absolute_limits_while_an_admitted_swap_drains() {
+        assert_eq!(cutoff(1_000, 9_000, 2_000), 1_100);
+        assert_eq!(cutoff(1_000, 9_000, 400), 1_050);
+        assert_eq!(cutoff(1_000, 1_003, 2_000), 1_003);
+        assert_eq!(cutoff(1_000, 999, 2_000), 999);
+
+        // Use separate open descriptions just like the two processes.
+        // Advance the monotonic clock deterministically through contention
+        // on the admission lock and the swap, including a 25 ms stall.
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir().join(format!("directory-gate-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let path = root.join("verified");
+        let publisher = Publisher::open(&path).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let active = activation(&path, uid).unwrap();
+        let intent = lock_target(&path, uid, false).unwrap();
+        shared(&intent).unwrap();
+        let limit = cutoff(1_000, 9_000, 2_000);
+        assert!(acquire(&publisher.file, limit, || {
+            intent.unlock().unwrap();
+            1_006
+        }));
+        assert!(matches!(
+            activation(&path, uid),
+            Err(writer::Error::Superseded)
+        ));
+        assert!(acquire(&publisher.active, limit, || {
+            active.unlock().unwrap();
+            1_031
+        }));
+        publisher.active.unlock().unwrap();
+        publisher.file.unlock().unwrap();
+
+        let suspended = activation(&path, uid).unwrap();
+        assert!(!acquire(&publisher.active, limit, || limit));
+        drop(suspended);
+        drop(publisher);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(root.join("publisher")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn pending_work_may_cross_only_continuously_identical_complete_reads() {
         let root = std::env::temp_dir().join(format!("directory-head-{}", std::process::id()));
         use std::os::unix::fs::DirBuilderExt;
@@ -218,11 +281,11 @@ mod tests {
         let first = observation(1, "a");
         let later = observation(2, "a");
         assert!(!current(&first));
-        publisher.advance(&first, 2_000).unwrap();
+        publisher.advance(&first, 0).unwrap();
         assert!(Publisher::open(&path).is_err());
         assert!(current(&first));
         assert!(!current(&later));
-        publisher.advance(&later, 2_000).unwrap();
+        publisher.advance(&later, 0).unwrap();
         assert!(current(&first) && current(&later));
         let records = Records {
             devices: vec![],
@@ -242,12 +305,12 @@ mod tests {
         publisher.file.unlock().unwrap();
         let suspended = activation(&path, uid).unwrap();
         // A frozen helper cannot prevent supersession.
-        publisher.advance(&changed, 2_000).unwrap();
+        publisher.advance(&changed, clock::boot_ms() + 3).unwrap();
         drop(suspended);
         assert!(activation(&path, uid).is_ok());
         assert!(current(&changed) && !current(&later));
         let returned = observation(4, "a");
-        publisher.advance(&returned, 2_000).unwrap();
+        publisher.advance(&returned, 0).unwrap();
         assert!(!current(&changed) && !current(&first) && !current(&later));
         assert!(current(&returned));
         publisher

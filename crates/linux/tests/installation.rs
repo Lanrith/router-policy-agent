@@ -337,7 +337,10 @@ fn authority_rejects_overlapping_routes_and_untrusted_updates() {
     let names = routes.interfaces.keys().cloned().collect();
     assert!(routes.validate(&site, profile, now, &names).is_ok());
     routes.routes[1].prefix = "192.0.2.128/25".parse().unwrap();
-    assert!(routes.validate(&site, profile, now, &names).is_err());
+    assert_eq!(
+        routes.validate(&site, profile, now, &names),
+        Err(linux::writer::Error::RouteLayout)
+    );
     request.grants[0].expires_boot_ms = now.boot_ms + 91_000;
     assert!(request.validate(&site, profile, None, now).is_err());
     request.grants[0].expires_boot_ms = now.boot_ms + 10_000;
@@ -410,4 +413,28 @@ fn t05_staging_delay_does_not_revoke_the_previous_generation() {
         request.validate(&site, profile, None, now),
         Err(Error::Authority)
     );
+}
+
+#[test]
+fn t05_route_clock_and_age_fail_separately_at_the_exact_guard_boundary() {
+    use linux::writer::Error;
+    use policy::timing::Clock;
+    let (site, routes, _) = fixture();
+    let profile = site.timing.validate(60_000).unwrap();
+    let names = routes.interfaces.keys().cloned().collect();
+    let at = |offset| Clock {
+        boot_ms: routes.sampled.boot_ms + offset,
+        utc_ms: routes.sampled.utc_ms + offset,
+    };
+    let validate = |now| routes.validate(&site, profile, now, &names);
+    assert_eq!(validate(at(site.timing.withdrawal_ms - 1)), Ok(()));
+    assert_eq!(
+        validate(at(site.timing.withdrawal_ms)),
+        Err(Error::RouteAge)
+    );
+    let discontinuity = Clock {
+        utc_ms: routes.sampled.utc_ms + site.timing.clock_error_ms + 1,
+        ..routes.sampled
+    };
+    assert_eq!(validate(discontinuity), Err(Error::RouteClock));
 }

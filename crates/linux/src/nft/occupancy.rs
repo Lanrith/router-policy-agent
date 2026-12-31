@@ -22,10 +22,10 @@ pub struct Occupancy {
 
 fn read(path: &str) -> Result<u32> {
     fs::read_to_string(path)
-        .map_err(|_| Error::Contract)?
+        .map_err(|_| Error::TrackingCapacity)?
         .trim()
         .parse()
-        .map_err(|_| Error::Contract)
+        .map_err(|_| Error::TrackingCapacity)
 }
 
 fn capacity() -> Result<u32> {
