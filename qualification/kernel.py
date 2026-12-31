@@ -20,6 +20,7 @@ STORE = Path("/var/lib/router-policy-v3")
 CONF = Path("/etc/router-policy-agent")
 DATA = Path("/run/lanrith-policy")
 SOCK = "/run/router-policy-helper/writer.sock"
+VERIFIED = Path("/run/router-policy-reader/verified")
 OWNER = "a" * 64
 LINKS = ["lan0", "lan1"]
 USERS = {"helper": 751, "collector": 752, "reconcile": 753, "reader": 980}
@@ -136,6 +137,18 @@ def refresh(project=None):
     return sample
 
 
+def mark_verified(receipt):
+    """Advance only the synthetic test reader's complete observation."""
+    VERIFIED.parent.mkdir(exist_ok=True)
+    os.chown(VERIFIED.parent, USERS["reader"], GROUP)
+    VERIFIED.parent.chmod(0o750)
+    tmp = VERIFIED.with_suffix(".tmp")
+    tmp.write_text("LRD1" + receipt * 2)
+    os.chown(tmp, USERS["reader"], GROUP)
+    tmp.chmod(0o640)
+    tmp.replace(VERIFIED)
+
+
 def prepare_accounts():
     for role, uid in USERS.items():
         name = "router-policy-" + role
@@ -191,6 +204,7 @@ def args(role, *commands):
 
 def provision(config, extension="/work/extension.nft", base=BASE, interfaces=LINKS):
     prepare_accounts()
+    mark_verified("d" * 64)
     sys.path.insert(0, "/work/usr/lib/lanrith")
     from lanrith.runtime.radius import journal
 
@@ -337,6 +351,7 @@ def proposal(generation, grants, project=None):
             "topology_generation": 1,
         },
         "anchor": sample,
+        "directory_receipt": VERIFIED.read_text()[4:68],
         "position": {
             "epoch": json.loads(Path("/run/lanrith-radius/origin.json").read_bytes())[
                 "epoch"

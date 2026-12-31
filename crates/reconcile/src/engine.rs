@@ -57,6 +57,7 @@ pub struct Revision {
 pub struct Proposal {
     fence: u64,
     pub revision: Revision,
+    pub directory_receipt: String,
     pub guard: Deadline,
     pub desired: Vec<Contribution>,
     pub report: Report,
@@ -424,7 +425,9 @@ impl Engine {
         if self.history.generation > self.reserved_until {
             self.persist()?;
         }
+        let directory_receipt = self.snapshot().ok_or(Error::Waiting)?.receipt();
         Ok(Proposal {
+            directory_receipt,
             fence: self.fence,
             revision: Revision {
                 writer_epoch: self.history.writer_epoch,

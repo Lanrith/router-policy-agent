@@ -348,13 +348,15 @@ impl Backend {
             return Err(Error::ActivationTimeout);
         }
         next.activate(margin, &condition, prior)?;
-        let inspected = next.inspect_at(next.generation, margin)?;
-        // Only pre-commit supersession can leave the previous installation
-        // untouched. An unsuccessful postcondition requires withdrawal.
+        // Check immediately on activation, before the potentially large
+        // readback. New input after this point cannot change what was
+        // current at commit, or move the guard past its original cutoff.
+        // An ambiguous activation still requires withdrawal.
         check().map_err(|error| match error {
             Error::Superseded => Error::Generation,
             other => other,
         })?;
+        let inspected = next.inspect_at(next.generation, margin)?;
         self.current = Some(next);
         Ok(inspected)
     }

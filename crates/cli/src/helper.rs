@@ -1,6 +1,6 @@
 use crate::{
-    COLLECTOR, Failure, HELPER, MAX_BATCH, MAX_CONFIG, RECONCILER, Result, collector::Fence, event,
-    identity, read, service,
+    COLLECTOR, Failure, HELPER, MAX_BATCH, MAX_CONFIG, READER, RECONCILER, Result,
+    collector::Fence, event, identity, read, service,
 };
 use clap::{Parser, Subcommand};
 use linux::{
@@ -47,6 +47,7 @@ struct Proof {
     revision: String,
     profile: Profile,
     collector: u32,
+    reader: u32,
 }
 
 impl Proof {
@@ -125,6 +126,13 @@ impl Proof {
                 return Err(Error::Superseded);
             }
         }
+        // The reader fences all previous observations before submitting
+        // the next complete read. No directory contents cross this boundary.
+        if !crate::reader::receipt::current(self.reader, &request.directory_receipt)
+            .map_err(|_| Error::Generation)?
+        {
+            return Err(Error::Superseded);
+        }
         clock::trusted(self.profile).map_err(|_| Error::Clock)
     }
 }
@@ -164,6 +172,7 @@ async fn serve() -> Result<()> {
     let mut proof = Proof {
         started: clock::sample(),
         collector: files::account(COLLECTOR)?,
+        reader: files::account(READER)?,
         arm: control::require_arm(&site.owner_revision)?,
         revision: site.owner_revision.clone(),
         profile,

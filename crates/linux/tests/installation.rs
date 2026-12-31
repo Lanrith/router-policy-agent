@@ -113,6 +113,7 @@ fn fixture() -> (Installation, Routes, Publish) {
             topology_generation: 1,
         },
         anchor: now,
+        directory_receipt: "d".repeat(64),
         position: evidence::radius::Position {
             epoch: "test-epoch".into(),
             cursor: 1,

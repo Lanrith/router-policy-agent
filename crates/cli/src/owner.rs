@@ -66,6 +66,30 @@ fn listener<T: DeserializeOwned + Send + 'static, R: Serialize + Send + Sync + '
     Ok(receiver)
 }
 
+/// Keep at most one diagnostic in memory, including when a select loses
+/// to a higher-priority event. A long writer call cannot consume the
+/// entire status transport budget. Expensive detail work stays outside it.
+struct Diagnostics {
+    inbox: Inbox<Query, Value>,
+    pending: Option<(Instant, Message<Query, Value>)>,
+}
+
+impl Diagnostics {
+    async fn next(&mut self, during_write: bool) -> Result<Message<Query, Value>> {
+        if self.pending.is_none() {
+            let job = self.inbox.recv().await.ok_or(Failure::Request)?;
+            self.pending = Some((Instant::now(), job));
+        }
+        if during_write && let Some((since, _)) = &self.pending {
+            tokio::time::sleep_until(*since + Duration::from_millis(150)).await;
+        }
+        self.pending
+            .take()
+            .map(|(_, job)| job)
+            .ok_or(Failure::Request)
+    }
+}
+
 struct Owner {
     mode: Mode,
     owner_revision: String,
@@ -74,6 +98,7 @@ struct Owner {
     writer: Option<u32>,
     engine: Engine,
     health: Health,
+    queries: Diagnostics,
 }
 
 impl Owner {
@@ -109,15 +134,41 @@ impl Owner {
         // Bound transport separately from the immutable kernel deadline.
         // The helper rechecks the original anchor around staging and commit.
         let budget = self.profile.timing().withdrawal_ms.min(5_000);
-        Ok(ipc::request(
+        let send = ipc::request(
             ipc::WRITER,
             self.writer.ok_or(Failure::Mode)?,
             &request,
             MAX_BATCH,
             4096,
             Duration::from_millis(budget),
-        )
-        .await?)
+        );
+        tokio::pin!(send);
+        loop {
+            tokio::select! {
+                biased;
+                response = &mut send => return Ok(response?),
+                message = self.queries.next(true) => {
+                    let (query, reply) = message?;
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let mut view = if matches!(query, Query::Health {}) {
+                        let mut view = self.health.answer(self.mode, &self.engine, query);
+                        view["state"] = "unverified".into();
+                        view["installation"] = "unverified".into();
+                        view["reason"] = match request {
+                            Request::Withdraw {} => "withdrawal_pending",
+                            _ => "publication_pending",
+                        }.into();
+                        view
+                    } else {
+                        serde_json::json!({"error":"writer_pending", "retry":true})
+                    };
+                    status::without_null(&mut view);
+                    let _ = reply.send(view);
+                }
+            }
+        }
     }
 
     fn emergency_proof(&mut self) -> bool {
@@ -395,6 +446,10 @@ pub(crate) async fn serve() -> Result<()> {
         writer,
         engine,
         health: Health::default(),
+        queries: Diagnostics {
+            inbox: listener(ipc::STATUS, 0, MAX_CONFIG, status::LIMIT, 500)?,
+            pending: None,
+        },
     };
     owner.health.timing = profile.timing();
     owner
@@ -423,7 +478,6 @@ pub(crate) async fn serve() -> Result<()> {
         MAX_BATCH,
         profile.timing().withdrawal_ms.min(5_000),
     )?;
-    let mut queries = listener::<Query, Value>(ipc::STATUS, 0, MAX_CONFIG, status::LIMIT, 500)?;
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| Failure::Request)?;
     let mut watchdog = tokio::time::interval(Duration::from_millis(
@@ -435,13 +489,15 @@ pub(crate) async fn serve() -> Result<()> {
         tokio::select! {
             biased;
             _=stop.recv()=>return owner.withdraw().await,
-            update=batches.recv()=>{
-                let (update,ack)=update.ok_or(Failure::Request)?;
-                let _=ack.send(owner.collect(update).await);
-            }
+            // A verified read may contain withdrawals. Drain it before
+            // trying another renewal with the previous snapshot.
             snapshot=directory.recv()=>{
                 let (snapshot,ack)=snapshot.ok_or(Failure::Request)?;
                 let _=ack.send(owner.handle_directory(snapshot).await);
+            }
+            update=batches.recv()=>{
+                let (update,ack)=update.ok_or(Failure::Request)?;
+                let _=ack.send(owner.collect(update).await);
             }
             _=watchdog.tick()=>{
                 match owner.now(){
@@ -467,8 +523,9 @@ pub(crate) async fn serve() -> Result<()> {
                 }
                 let _=reply.send(ipc::Receipt{accepted,sequence:0});
             }
-            query=queries.recv()=>{
-                let (query,reply)=query.ok_or(Failure::Request)?;
+            query=owner.queries.next(false)=>{
+                let (query,reply)=query?;
+                if reply.is_closed() { continue; }
                 let mut answer=owner.health.answer(mode,&owner.engine,query);
                 status::without_null(&mut answer);
                 let _=reply.send(answer);

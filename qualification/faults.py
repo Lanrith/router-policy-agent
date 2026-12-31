@@ -61,12 +61,12 @@ def queue(update):
     return sock
 
 
-def rejected(stream):
+def rejected(stream, outcome="unverified"):
     with stream:
         magic, length = struct.unpack("!4sI", k.exact(stream, 8))
         require(magic == b"LRP1" and length <= 4096, "writer frame")
         report = json.loads(k.exact(stream, length))
-        require(report["outcome"] == "unverified", report)
+        require(report["outcome"] == outcome, report)
 
 
 def main():
@@ -77,6 +77,16 @@ def main():
         emit = evidence_source()
         accepted(peers, False)
         with k.daemon("helper", "serve", k.SOCK) as writer:
+            # Pause between complete read and delivery. The stale proposal
+            # still has time left on every deadline and no new journal
+            # entries. The independent directory fence alone rejects it.
+            with frozen(writer):
+                stale = queue(k.proposal(1, [k.grant()]))
+                k.mark_verified("e" * 64)
+            rejected(stale, "superseded")
+            accepted(peers, False)
+            empty()
+            print("T05 directory withdrawal fenced before delivery", flush=True)
             k.publish(1, [k.grant()])
             accepted(peers, True)
             require(

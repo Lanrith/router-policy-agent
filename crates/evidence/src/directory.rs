@@ -237,6 +237,22 @@ impl Snapshot {
     pub fn watermark(&self) -> &Watermark {
         &self.watermark
     }
+    /// Binds a publication to this exact complete observation, including
+    /// its original read time. A newer read of identical content cannot
+    /// accidentally approve an intervening, older proposal.
+    pub fn receipt(&self) -> String {
+        digest(
+            &serde_json::to_vec(&(
+                &self.issuer,
+                self.started_ms,
+                &self.watermark.authority,
+                self.watermark.revision,
+                &self.watermark.content,
+            ))
+            .expect("a tuple of strings and integers is serializable"),
+        )
+    }
+
     pub fn started_ms(&self) -> u64 {
         self.started_ms
     }

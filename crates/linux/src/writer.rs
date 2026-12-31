@@ -33,6 +33,7 @@ pub struct Publish {
     pub owner_revision: String,
     pub revision: Revision,
     pub anchor: Clock,
+    pub directory_receipt: String,
     pub position: evidence::radius::Position,
     pub grants: Vec<Grant>,
 }
@@ -181,6 +182,7 @@ impl Publish {
             owner_revision: owner_revision.into(),
             revision: plan.revision,
             anchor: batch.anchor,
+            directory_receipt: plan.directory_receipt.clone(),
             position: (&batch.checkpoint).into(),
             grants: plan
                 .surviving()
@@ -208,6 +210,7 @@ impl Publish {
     ) -> Result<(), Error> {
         let rev = self.revision;
         if self.schema != 1
+            || !is_digest(&self.directory_receipt)
             || !evidence::identifier(&self.position.epoch)
             || self.owner_revision != site.owner_revision
             || rev.topology_generation != site.topology.generation

@@ -6,7 +6,7 @@ use evidence::{
 };
 use linux::{clock, files, ipc};
 use policy::timing::Profile;
-use reconcile::config::Installation;
+use reconcile::config::{Installation, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::time::{Instant, sleep_until};
 use zeroize::Zeroizing;
+
+pub(crate) mod receipt;
 
 const MAPPING: &str = "/etc/router-policy-agent/reader-v1.json";
 const CA: &str = "/run/credentials/router-policy-reader.service/ca.pem";
@@ -57,7 +59,12 @@ async fn fetch(
     Ok(config.read(utc_ms, &anchors, password).await?)
 }
 
-async fn refresh(site: &Installation, profile: Profile, server: u32) -> Result<()> {
+async fn refresh(
+    site: &Installation,
+    profile: Profile,
+    server: u32,
+    progress: Option<&mut receipt::Publisher>,
+) -> Result<()> {
     let anchor = clock::trusted(profile)?;
     // Reload all three files on each attempt. Do not fall back to a previous
     // trust anchor or password if a rotation is incomplete.
@@ -77,6 +84,9 @@ async fn refresh(site: &Installation, profile: Profile, server: u32) -> Result<(
         anchor.utc_ms,
     )
     .await?;
+    if let Some(file) = progress {
+        file.advance(&snapshot)?;
+    }
     let now = clock::trusted(profile)?;
     if now.check(anchor, profile).is_err() || now.boot_ms - anchor.boot_ms > site.timing.read_ms {
         return Err(Error::Timeout.into());
@@ -138,11 +148,14 @@ async fn serve() -> Result<()> {
     let profile = config.validate()?.ok_or(Failure::Mode)?;
     let site = config.installation.ok_or(Failure::Mode)?;
     let server = files::account(RECONCILER)?;
+    let mut progress = (config.mode == Mode::Enforce)
+        .then(|| receipt::Publisher::open(Path::new(receipt::VERIFIED)))
+        .transpose()?;
     let mut faults = 0_u64;
     loop {
         let start = Instant::now();
         let attempt = clock::sample();
-        let delay = match refresh(&site, profile, server).await {
+        let delay = match refresh(&site, profile, server, progress.as_mut()).await {
             Ok(()) => {
                 faults = 0;
                 site.timing.directory_ms

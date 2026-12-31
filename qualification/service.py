@@ -63,6 +63,20 @@ def submit(records):
         watermark=dict(authority="b" * 64, content=digest(encode(records))),
         records=records,
     )
+    watermark = snapshot["watermark"]
+    k.mark_verified(
+        digest(
+            encode(
+                [
+                    snapshot["issuer"],
+                    snapshot["started_ms"],
+                    watermark["authority"],
+                    watermark.get("revision"),
+                    watermark["content"],
+                ]
+            )
+        )
+    )
     receipt = k.request(DIRECTORY, snapshot, k.USERS["reader"])
     require(receipt["accepted"], ("directory rejected", receipt))
 
@@ -347,6 +361,45 @@ def verify_ledger(peers, retired):
     raise AssertionError(("missing flow accounting", view["installation"]))
 
 
+def paused_writer(writer):
+    from qualification.faults import frozen
+
+    with frozen(writer):
+        start = time.monotonic()
+        pending = wait_for(lambda h: h["reason"] == "publication_pending", timeout=1.35)
+        require(
+            pending["state"] == "unverified"
+            and pending["installation"] == "unverified",
+            "stalled write reported as installed",
+        )
+        busy = k.request(STATUS, {"query": "grants"}, 0)
+        require(busy == {"error": "writer_pending", "retry": True}, "stale details")
+        require(time.monotonic() - start < 1.8, "diagnostics stalled")
+    wait_for(lambda h: h["reason"] == "verified")
+    print("T10 pending writer reported promptly without a false receipt", flush=True)
+
+
+def interrupted_directory(peers):
+    # A new complete read exists, but delivery to the reconciler is
+    # stalled. Keep every other input fresh past the 2 s hard limit.
+    # An earlier snapshot must never renew this installation.
+    first = time.monotonic()
+    k.mark_verified("f" * 64)
+    while time.monotonic() < first + 2.01:
+        facts()
+        k.refresh()
+        time.sleep(0.08)
+    for version in (4, 6):
+        probe(peers, 0, version, 9000, False)
+    report = health()
+    require(report["installation"] != "verified", "stale directory verified")
+    require(report["collection_age_ms"] < 1500, "collection unexpectedly stalled")
+    directory()
+    wait_for(lambda h: h["reason"] == "verified" and h["report"]["contributions"] == 2)
+    probe(peers, 0, 4, 9000, True)
+    print("T05 stalled directory delivery could not renew a stale grant", flush=True)
+
+
 def blocked_consumer():
     client = socket.socket(socket.AF_UNIX)
     client.settimeout(1)
@@ -402,6 +455,7 @@ def main():
                 )
             )
             probe(peers, 0, 4, 9000, False)
+            paused_writer(writer)
             begin(emit, 1)
             wait_for(
                 lambda s: (
@@ -461,6 +515,7 @@ def main():
                 )
             )
             probe(peers, 0, 4, 9000, True)
+            interrupted_directory(peers)
             blocked = blocked_consumer()
             t0 = time.monotonic()
             emit("stop", dict(admission_id=ID, session_id=SESSION))
