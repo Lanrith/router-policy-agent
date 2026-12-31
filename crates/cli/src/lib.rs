@@ -118,7 +118,10 @@ pub fn run<T: Parser, F: Future<Output = Result<()>>>(start: impl FnOnce(T) -> F
             .nth(1)
             .is_some_and(|arg| arg == "-version" || arg == "--version")
     {
-        println!("{}", env!("CARGO_PKG_VERSION"));
+        println!(
+            "{}",
+            option_env!("LANRITH_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
         return ExitCode::SUCCESS;
     }
     let options = match T::try_parse() {
