@@ -5,17 +5,17 @@
   "endpoint": "192.0.2.10:636",
   "server_name": "directory0.example.test",
   "transport": "ldaps",
-  "bind_dn": "cn=policy-reader,ou=services,dc=example,dc=test",
+  "bind_dn": "cn=policy-reader,ou=users,dc=example,dc=test",
   "mapping": {
     "devices": {
       "dn": "ou=users,dc=example,dc=test",
       "scope": "subtree",
-      "class": "inetOrgPerson"
+      "class": "user"
     },
     "groups": {
       "dn": "ou=groups,dc=example,dc=test",
       "scope": "subtree",
-      "class": "groupOfNames"
+      "class": "group"
     },
     "id": "uid",
     "enrollment": {
@@ -24,7 +24,7 @@
     },
     "key": "macAddress",
     "mac": "macAddress",
-    "active": "lanrithActive",
+    "active": "ak-active",
     "members": "member",
     "backlinks": "memberOf",
     "policy": "lanrithPolicy"

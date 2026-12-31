@@ -28,7 +28,7 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def prepare():
+def prepare(work=Path("/work")):
     require(
         os.getpid() == 1 or os.environ.get("POLICY_ISOLATED_TEST") == "yes",
         "Guest suite only",
@@ -47,7 +47,7 @@ def prepare():
         with Path("/etc/group").open("a") as groups:
             groups.write("lanrith-evidence:x:747:freerad\n")
     for name in ["usr/lib/lanrith", "usr/share/lanrith"]:
-        shutil.copytree("/work/" + name, "/" + name, dirs_exist_ok=True)
+        shutil.copytree(work / name, "/" + name, dirs_exist_ok=True)
     Path(MODULE).chmod(0o755)
     policy = json.loads(Path("/usr/share/lanrith/radius.json").read_bytes())
     for host in [*policy["listeners"], WIRED, WIFI, policy["proxy"]["address"]]:
@@ -74,9 +74,9 @@ def prepare():
         )
         for name in ["sites-enabled/inner-tunnel", "mods-enabled/eap"]:
             (root / name).write_text("# test\n")
-    for path in Path("/work/etc/freeradius/3.0").rglob("*"):
+    for path in (work / "etc/freeradius/3.0").rglob("*"):
         if path.is_file():
-            destination = PROXY / path.relative_to("/work/etc/freeradius/3.0")
+            destination = PROXY / path.relative_to(work / "etc/freeradius/3.0")
             destination.write_bytes(path.read_bytes())
     for root in [PROXY, UPSTREAM]:
         for path in [root, *root.rglob("*")]:
@@ -112,6 +112,19 @@ def configure_upstream(policy):
                 Tunnel-Type := VLAN
                 Tunnel-Medium-Type := IEEE-802
                 Tunnel-Private-Group-Id := "1"
+            }
+            reject
+        }
+        if (&User-Name == "02ABCDEF0014") {
+            update reply {
+                Reply-Message := "TEST-DISABLED"
+            }
+            reject
+        }
+        if (&User-Name == "02ABCDEF0015") {
+            update reply {
+                Reply-Message := "TEST-ACTIVE"
+                Session-Timeout := 1
             }
             reject
         }
@@ -153,6 +166,23 @@ def configure_upstream(policy):
             elsif (&User-Name == "02ABCDEF0006") {
                 update reply {
                     Tunnel-Private-Group-Id := "98"
+                }
+            }
+            elsif (&User-Name == "02ABCDEF0010") {
+                update reply {
+                    Tunnel-Private-Group-Id := "4095"
+                }
+            }
+            elsif (&User-Name == "02ABCDEF0011") {
+                update reply {
+                    Tunnel-Private-Group-Id := "22"
+                    Tunnel-Private-Group-Id += "1"
+                }
+            }
+            elsif (&User-Name == "02ABCDEF0012") {
+                update reply {
+                    Tunnel-Private-Group-Id := "22"
+                    Tunnel-Type += VLAN
                 }
             }
             elsif (&User-Name != "02ABCDEF0007") {

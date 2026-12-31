@@ -2,10 +2,11 @@ CARGO ?= cargo
 LANRITH ?= ../lanrith-rust
 VERSION ?= $(shell cat VERSION)
 WORK ?= target/qualification
-SUITES ?= owner kernel differential retirement protocols service installed directory radius access translation tunnel faults
+AUTHENTIK_CACHE ?= $(WORK)/authentik
+SUITES ?= owner kernel differential retirement protocols service installed directory radius radius_matrix access translation tunnel owner_tunnel faults
 RPA_CASES ?= 65536
 
-.PHONY: build fmt check test lint security fuzz kernel integration capacity catalogue review-lab fixtures vm qualify package help
+.PHONY: build fmt check test lint security fuzz kernel integration capacity providers samba authentik-prepare authentik catalogue review-lab fixtures vm qualify package help
 ## build: Build the seven Rust commands for Linux
 build:
 	$(CARGO) build --locked --workspace --release
@@ -50,6 +51,27 @@ integration: kernel
 capacity:
 	$(CARGO) test --locked --release -p linux --test capacity t11_example -- --ignored --nocapture
 	python3 qualification/netlink.py --lanrith "$(LANRITH)" --capacity
+
+## providers: Run local OpenLDAP and Samba AD transport and schema checks
+providers: build
+	python3 qualification/providers.py openldap
+	python3 qualification/providers.py samba
+
+## samba: Run the Samba AD checks and the offline T01 packet experiment
+samba: build
+	@test -n "$(BASE)" && test -n "$(BASE_SHA256)"
+	python3 qualification/providers.py samba --lanrith "$(LANRITH)" \
+		--base "$(BASE)" --base-sha256 "$(BASE_SHA256)"
+
+## authentik-prepare: Fetch pinned Linux amd64 fixtures into a private rootless cache
+authentik-prepare:
+	python3 qualification/authentik_lab.py prepare --cache "$(AUTHENTIK_CACHE)"
+
+## authentik: Run the offline Authentik LDAP and forwarding tests
+authentik: build
+	@test -n "$(BASE)" && test -n "$(BASE_SHA256)"
+	python3 qualification/authentik_lab.py run --lanrith "$(LANRITH)" \
+		--cache "$(AUTHENTIK_CACHE)" --base "$(BASE)" --base-sha256 "$(BASE_SHA256)"
 
 ## catalogue: Print mandatory VM and lab cases and AC01 through AC19
 catalogue:

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Local T03 provider fixtures. All base DNs, passwords and CAs are disposable."""
 
 import argparse
@@ -88,6 +87,7 @@ def certificates(path, hostname=HOST):
     (path / "certificate.conf").write_text(
         "subjectAltName=DNS:"
         + hostname
+        + ",IP:127.0.0.1"
         + "\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\nauthorityKeyIdentifier=keyid:always\nsubjectKeyIdentifier=hash\n"
     )
     run(
@@ -142,16 +142,18 @@ def mapping():
         active="description",
         policy="description",
     )
+    config["mapping"]["devices"]["class"] = "inetOrgPerson"
+    config["mapping"]["groups"]["class"] = "groupOfNames"
     config["mapping"].pop("backlinks")
     return config
 
 
-def check(path, config, expected, ca="ca.pem"):
+def check(path, config, expected, ca="ca.pem", *, details=False, reader=None):
     settings = path / "reader.json"
     settings.write_text(json.dumps(config))
     result = subprocess.run(
         [
-            READER,
+            reader or READER,
             "check",
             settings,
             "--ca",
@@ -159,6 +161,7 @@ def check(path, config, expected, ca="ca.pem"):
             "--password-file",
             path / "bind",
         ],
+        check=False,
         capture_output=True,
         timeout=20,
         text=True,
@@ -186,7 +189,7 @@ def check(path, config, expected, ca="ca.pem"):
         and tuple(data[k] for k in ("devices", "groups", "invalid_groups")) == expected,
         ("Unexpected snapshot summary", data),
     )
-    return data["authority"]
+    return data if details else data["authority"]
 
 
 def ldap(path, operation, text):
@@ -287,11 +290,18 @@ def openldap_suite(path):
     with openldap(path) as config:
         for transport, port in [("ldaps", 1636), ("start_tls", 1389)]:
             cfg = {**config, "transport": transport, "endpoint": f"127.0.0.1:{port}"}
-            authority = check(path, cfg, (3, 3, 0))
+            baseline = check(path, cfg, (3, 3, 0), details=True)
             for page in (1, 2, 3):
+                page_data = check(
+                    path, {**cfg, "page_size": page}, (3, 3, 0), details=True
+                )
                 verify(
-                    check(path, {**cfg, "page_size": page}, (3, 3, 0)) == authority,
-                    "Paging changed provider identity",
+                    page_data["content_sha256"] == baseline["content_sha256"],
+                    "Paging changed the normalized records",
+                )
+                verify(
+                    page_data["authority"] != baseline["authority"],
+                    "Paging profile is missing from the installation fingerprint",
                 )
             check(path, {**cfg, "server_name": "wrong.example.test"}, None)
             check(path, cfg, None, "server.pem")
@@ -347,11 +357,24 @@ def openldap_suite(path):
 
 
 def main():
+    from provider_driver import add_router_options, isolate
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=["openldap", "samba"])
+    add_router_options(parser)
     args = parser.parse_args()
+    if bool(args.base) != bool(args.base_sha256) or (
+        args.base and args.suite != "samba"
+    ):
+        parser.error("Pass --base and --base-sha256 together with samba")
+    if os.environ.get("POLICY_ISOLATED_TEST") != "yes":
+        isolate(args.suite)
+    os.umask(0o077)
     verify(
-        os.environ.get("POLICY_ISOLATED_TEST") == "yes"
+        os.getpid() == 1
+        and os.geteuid() == 0
+        and Path("/proc/self/uid_map").read_text().split()[1] != "0"
+        and os.readlink("/proc/self/ns/net") != os.environ.get("POLICY_OUTER_NETWORK")
         and socket.if_nameindex() == [(1, "lo")],
         "A disposable network namespace with loopback only is required",
     )
@@ -361,7 +384,7 @@ def main():
         else:
             from samba_lab import run_samba
 
-            run_samba(Path(tmp))
+            run_samba(Path(tmp), args)
 
 
 if __name__ == "__main__":

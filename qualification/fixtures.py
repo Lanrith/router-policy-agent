@@ -8,7 +8,48 @@ import sys
 from pathlib import Path
 
 
-def radius(lanrith, output):
+def matrix(value):
+    scopes = value["identity"]["radius"]["admission"]["scopes"]
+    for nas, kind in [("wired-switch", "wired"), ("wireless", "wifi")]:
+        for number, options in enumerate(
+            (
+                {},
+                {
+                    "allow_nas_default": True,
+                    "on_upstream_reject": "accept_local",
+                    "default_placement": "nas",
+                },
+                {
+                    "on_upstream_reject": "accept_local",
+                    "default_placement": "network",
+                    "default_network": "devices",
+                },
+                {
+                    "placement": "fixed",
+                    "expected_network": "devices",
+                    "on_upstream_reject": "reject",
+                },
+                {
+                    "placement": "fixed",
+                    "expected_network": "devices",
+                    "on_upstream_reject": "accept_local",
+                },
+                {"placement": "fixed"},
+                {"placement": "fixed", "on_upstream_reject": "accept_local"},
+            )
+        ):
+            name = f"{kind}-{number}"
+            selector = {"port": 20 + number} if kind == "wired" else {"ssid": name}
+            scopes[name] = {
+                "nas": nas,
+                "networks": ["devices", "home"],
+                **selector,
+                **options,
+            }
+    return value
+
+
+def radius(lanrith, output, *, expanded=False):
     sys.path.insert(0, str(lanrith.absolute()))
     from lanrith.build.assembly import _write_runtime_command
     from lanrith.compiler import render
@@ -20,7 +61,7 @@ def radius(lanrith, output):
         "radius_wireless": "B" * 32,
         "radius_upstream": "C" * 32,
     }
-    owner = render.normalize(scoped())
+    owner = render.normalize(matrix(scoped()) if expanded else scoped())
     files = radius.render(owner)
     files["counter.nft"] = "\n".join(
         ["table inet lanrith {", *observation.counter(owner), "}", ""]
@@ -50,12 +91,30 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     radius(args.lanrith, args.output)
+    radius(args.lanrith, args.output / "matrix", expanded=True)
     from lanrith.compiler import render
     from lanrith.build.assembly import _write_runtime_command
     from lanrith.build.runtime_files import install_modules
     from lanrith.compiler.policy import additive_units
     from lanrith.compiler.firewall.additive import extension
-    from tests.support.policy.additive import preview, site
+    from tests.support.policy.additive import preview, site, translated_site
+    from lanrith.compiler.translation import translation
+
+    translated = translated_site()
+    translated_files = render.render(translated)
+    target = args.output / "owner-tunnel"
+    target.mkdir(parents=True, exist_ok=True)
+    for name, source in {
+        "owner.nft": "usr/lib/lanrith-build/additive-shadow.nft",
+        "extension.nft": "usr/share/lanrith/policy-v3.nft",
+        "config.json": "etc/router-policy-agent/agent-v1.json",
+        "evidence.json": "usr/share/lanrith/policy-evidence-v1.json",
+    }.items():
+        (target / name).write_text(translated_files[source])
+    manifests = translation.manifests(render.normalize(translated))
+    for component in manifests:
+        assert component["text"] == translated_files[component["config"].lstrip("/")]
+    (target / "translators.json").write_text(json.dumps(manifests))
 
     normal = render.normalize(site())
     installed = additive_units.render(
@@ -70,6 +129,7 @@ if __name__ == "__main__":
         library / "lanrith",
         (
             "runtime/policy/facts.py",
+            "runtime/radius/journal.py",
             "runtime/policy/leases.py",
             "runtime/policy/paths.py",
             "runtime/policy/provider.py",
@@ -92,17 +152,14 @@ if __name__ == "__main__":
             target = args.output / "installed" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(contents)
-        if (
-            name.startswith(
-                (
-                    "etc/router-policy-agent/",
-                    "usr/share/lanrith/policy-",
-                    "usr/lib/systemd/system/router-policy-",
-                    "usr/lib/sysusers.d/85-lanrith-additive",
-                )
+        if name.startswith(
+            (
+                "etc/router-policy-agent/",
+                "usr/share/lanrith/policy-",
+                "usr/lib/systemd/system/router-policy-",
+                "usr/lib/sysusers.d/85-lanrith-additive",
             )
-            or name in ("etc/nftables.conf", "usr/lib/lanrith-build/additive-shadow.nft")
-        ):
+        ) or name in ("etc/nftables.conf", "usr/lib/lanrith-build/additive-shadow.nft"):
             target = args.output / "site" / name
             target.parent.mkdir(exist_ok=True, parents=True)
             target.write_text(contents)
