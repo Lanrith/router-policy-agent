@@ -100,7 +100,10 @@ impl Proof {
         let position = &request.position;
         let head = position
             .high_water(Path::new("/run/lanrith-radius"))
-            .map_err(|_| Error::Generation)?;
+            .map_err(|error| match error {
+                evidence::radius::JournalError::Busy => Error::Superseded,
+                _ => Error::Generation,
+            })?;
         if head > position.cursor {
             // The writer has no permission to read the journal payload.
             // Ask its separately authenticated collector for proof that

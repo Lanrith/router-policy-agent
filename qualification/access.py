@@ -4,6 +4,7 @@ The guest emulates the NAS on tagged veth links. The agent has no control
 over admission, DHCP, the ordinary listener addresses or VLAN selection.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -216,7 +217,7 @@ class Session:
         require(receipt["event"]["admission"]["source"] == source, "admission source")
         self.start = int(time.time())
 
-    def account(self, lease, kind="Start", vlan=22):
+    def account(self, lease, kind="Start", vlan=22, lost=False):
         stamp = int(time.time())
         if kind == "Start":
             self.start = stamp
@@ -235,6 +236,9 @@ class Session:
             inputs += f'Called-Station-Id = "02-00-00-00-00-01:{self.ssid}"\n'
         response = r.send(self.policy, inputs, kind="acct", wifi=bool(self.ssid))
         require(response.startswith("Accounting-Response"), "NAS response")
+        if lost:
+            require(not (r.JOURNAL / "ready").stat().st_size, "lost event hidden")
+            return
         key = {"Start": "start", "Interim-Update": "interim", "Stop": "stop"}[kind]
         require(key in r.journal()[-1]["event"], "missing receipt")
 
@@ -389,9 +393,29 @@ def exercise(policy, peers, lease, home):
         active.account(lease)
         wait(3, active, "eligible")
         check(peers, lease, True, "correlated recovery", True)
-        active.account(lease, "Stop")
-        camera.account(home, "Stop")
-        wait(0, camera, "retired")
+        with (r.JOURNAL / "progress").open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            previous = r.journal()
+            active.account(lease, "Stop", lost=True)
+            cutoff = time.monotonic() + 2
+            r.login(policy, 1, 5, "Accept", 22)
+            require(r.journal() == previous, "unexpected commit under contention")
+        time.sleep(max(0, cutoff - time.monotonic()))
+        check(peers, lease, False, "lost receipt")
+        # A later successful append must not heal the lost Stop.
+        camera.account(home, "Interim-Update")
+        require(not (r.JOURNAL / "ready").stat().st_size, "broken epoch healed")
+        check(peers, lease, False, "later interim on broken epoch")
+        run(r.MODULE, "bootstrap")
+        member(camera=True)
+        wait(0)
+        check(peers, lease, False, "new epoch without new logins")
+        recovered = Session(policy, 5, "upstream")
+        recovered.account(lease)
+        wait(2, recovered, "eligible")
+        check(peers, lease, True, "new epoch with fresh evidence")
+        recovered.account(lease, "Stop")
+        wait(0, recovered, "retired")
 
 
 def replaced(login, remaining):

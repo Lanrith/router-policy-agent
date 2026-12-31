@@ -50,6 +50,7 @@ pub struct Authority {
     pub events_inode: u64,
     pub alternate_inode: u64,
     pub progress_inode: u64,
+    pub ready_inode: u64,
     pub clients: BTreeSet<String>,
 }
 
@@ -61,17 +62,38 @@ impl Authority {
             .read_to_end(&mut data)
             .map_err(|_| JournalError::Io)?;
         let origin: Self = strict::decode(&data, 16_384).map_err(|_| JournalError::Origin)?;
-        if origin.schema != 2
+        if origin.schema != 3
             || origin.boot != boot
             || origin.unit != "freeradius.service"
             || !identifier(&origin.epoch)
             || origin.service_uid == 0
             || origin.evidence_gid == 0
             || origin.records_gid == 0
-            || origin.events_inode == origin.progress_inode
-            || [origin.events_inode, origin.progress_inode].contains(&origin.alternate_inode)
+            || BTreeSet::from([
+                origin.events_inode,
+                origin.progress_inode,
+                origin.alternate_inode,
+                origin.ready_inode,
+            ])
+            .len()
+                != 4
         {
             return Err(JournalError::Origin);
+        }
+        // A failed writer must be able to signal loss even if progress
+        // itself could not be locked. Only bootstrap restores this latch.
+        let mut ready = regular(
+            dir,
+            "ready",
+            origin.service_uid,
+            Some((origin.evidence_gid, origin.device, origin.ready_inode)),
+        )?;
+        let mut flag = [0; 3];
+        if ready.metadata().map_err(|_| JournalError::Io)?.len() != 3
+            || ready.read_exact(&mut flag).is_err()
+            || flag != *b"OK\n"
+        {
+            return Err(JournalError::Progress);
         }
         Ok(origin)
     }
@@ -421,7 +443,8 @@ mod tests {
         let events = put("events", payload.as_bytes());
         let progress = put("progress", format!("1 {}\n", payload.len()).as_bytes());
         let origin = Authority {
-            schema: 2,
+            schema: 3,
+            ready_inode: put("ready", b"OK\n").ino(),
             alternate_inode: put("alternate", b"").ino(),
             boot: "boot".into(),
             epoch: "instance-1".into(),
@@ -435,7 +458,7 @@ mod tests {
             clients: BTreeSet::from(["ap".into()]),
         };
         if uid == 0 {
-            for file in ["events", "alternate", "progress"] {
+            for file in ["events", "alternate", "progress", "ready"] {
                 rustix::fs::chown(
                     path.join(file),
                     Some(rustix::process::Uid::from_raw(1)),
@@ -507,6 +530,22 @@ mod tests {
         publish("events", 2 * SEGMENT + 1, 2 * SEGMENT + 2);
         recovery.read(path, uid, now).unwrap();
         assert_eq!(recovery.checkpoint().unwrap().cursor, 2 * SEGMENT + 2);
+        put("ready", b"");
+        assert!(matches!(
+            journal.read(path, uid, now),
+            Err(JournalError::Progress)
+        ));
+        assert!(journal.checkpoint().is_err());
+        assert!(matches!(
+            Journal::at(path, "boot", uid, 0, None),
+            Err(JournalError::Progress)
+        ));
+        put("ready", b"NO\n");
+        assert!(matches!(
+            Journal::at(path, "boot", uid, 0, None),
+            Err(JournalError::Progress)
+        ));
+        put("ready", b"OK\n");
         put("progress", b"1 0\n");
         assert!(matches!(
             journal.read(path, uid, now),
