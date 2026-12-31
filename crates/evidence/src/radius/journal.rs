@@ -1,0 +1,356 @@
+//! The service manager creates an immutable origin and pins the inodes
+//! before starting FreeRADIUS. Only the service UID writes events and its
+//! receipt high-water mark. An interrupted append cannot look like silence.
+use super::{Checkpoint, Error, Frame, Replay};
+use crate::identifier;
+use policy::{strict, timing::Clock};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    io::Read,
+    os::unix::fs::{FileExt, MetadataExt},
+    path::Path,
+};
+
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_LINE: usize = 8192;
+
+#[derive(Debug, thiserror::Error)]
+pub enum JournalError {
+    #[error("journal_io")]
+    Io,
+    #[error("journal_origin")]
+    Origin,
+    #[error("journal_busy")]
+    Busy,
+    #[error("journal_progress")]
+    Progress,
+    #[error("journal_rotation")]
+    Rotation,
+    #[error("journal_record")]
+    Record,
+    #[error(transparent)]
+    Replay(#[from] Error),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authority {
+    pub schema: u8,
+    pub boot: String,
+    pub epoch: String,
+    pub unit: String,
+    pub service_uid: u32,
+    pub evidence_gid: u32,
+    pub device: u64,
+    pub events_inode: u64,
+    pub progress_inode: u64,
+    pub clients: BTreeSet<String>,
+}
+
+impl Authority {
+    fn read(dir: &File, boot: &str, owner: u32) -> Result<Self, JournalError> {
+        let file = regular(dir, "origin.json", owner, None)?;
+        let mut data = Vec::new();
+        file.take(16_385)
+            .read_to_end(&mut data)
+            .map_err(|_| JournalError::Io)?;
+        let origin: Self = strict::decode(&data, 16_384).map_err(|_| JournalError::Origin)?;
+        if origin.schema != 1
+            || origin.boot != boot
+            || origin.unit != "freeradius.service"
+            || !identifier(&origin.epoch)
+            || origin.service_uid == 0
+            || origin.evidence_gid == 0
+            || origin.events_inode == origin.progress_inode
+        {
+            return Err(JournalError::Origin);
+        }
+        Ok(origin)
+    }
+}
+
+fn regular(
+    dir: &File,
+    name: &str,
+    uid: u32,
+    identity: Option<(u32, u64, u64)>,
+) -> Result<File, JournalError> {
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| JournalError::Io)?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(|_| JournalError::Io)?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != uid || meta.mode() & 0o037 != 0 {
+        return Err(JournalError::Origin);
+    }
+    if identity.is_some_and(|expected| expected != (meta.gid(), meta.dev(), meta.ino())) {
+        return Err(JournalError::Rotation);
+    }
+    Ok(file)
+}
+
+fn directory(path: &Path, owner: u32) -> Result<File, JournalError> {
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| JournalError::Io)?;
+    let dir = File::from(fd);
+    let meta = dir.metadata().map_err(|_| JournalError::Io)?;
+    if meta.uid() != owner || meta.mode() & 0o027 != 0 {
+        return Err(JournalError::Origin);
+    }
+    Ok(dir)
+}
+
+fn high_water(mut file: &File) -> Result<(u64, u64), JournalError> {
+    if file.metadata().map_err(|_| JournalError::Io)?.len() > 128 {
+        return Err(JournalError::Progress);
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|_| JournalError::Io)?;
+    let (cursor, length) = text
+        .strip_suffix('\n')
+        .and_then(|line| line.split_once(' '))
+        .ok_or(JournalError::Progress)?;
+    let cursor = cursor.parse().map_err(|_| JournalError::Progress)?;
+    let length = length.parse().map_err(|_| JournalError::Progress)?;
+    if length > MAX_BYTES || cursor > super::MAX_EVENTS as u64 {
+        return Err(JournalError::Progress);
+    }
+    Ok((cursor, length))
+}
+
+pub struct Journal {
+    origin: Authority,
+    offset: u64,
+    replay: Replay,
+    previous: Option<Checkpoint>,
+    validated: bool,
+}
+
+impl Journal {
+    pub fn open(
+        path: &Path,
+        restart_ms: u64,
+        previous: Option<Checkpoint>,
+    ) -> Result<Self, JournalError> {
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|_| JournalError::Origin)?;
+        Self::at(path, boot.trim(), 0, restart_ms, previous)
+    }
+
+    fn at(
+        path: &Path,
+        boot: &str,
+        owner: u32,
+        restart_ms: u64,
+        previous: Option<Checkpoint>,
+    ) -> Result<Self, JournalError> {
+        let origin = Authority::read(&directory(path, owner)?, boot, owner)?;
+        if previous
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.epoch != origin.epoch)
+        {
+            return Err(JournalError::Rotation);
+        }
+        let replay = Replay::new(origin.epoch.clone(), origin.clients.clone(), restart_ms)?;
+        Ok(Self {
+            origin,
+            replay,
+            offset: 0,
+            previous,
+            validated: false,
+        })
+    }
+
+    pub fn poll(&mut self, path: &Path, now: Clock) -> Result<&Replay, JournalError> {
+        self.read(path, 0, now)
+    }
+
+    fn read(&mut self, path: &Path, owner: u32, now: Clock) -> Result<&Replay, JournalError> {
+        self.validated = false;
+        let dir = directory(path, owner)?;
+        let auth = &self.origin;
+        if Authority::read(&dir, &auth.boot, owner)? != *auth {
+            return Err(JournalError::Rotation);
+        }
+        let owned = |key, inode| {
+            regular(
+                &dir,
+                key,
+                auth.service_uid,
+                Some((auth.evidence_gid, auth.device, inode)),
+            )
+        };
+        let progress = owned("progress", auth.progress_inode)?;
+        flock(&progress, FlockOperation::NonBlockingLockShared).map_err(|_| JournalError::Busy)?;
+        let (cursor, end) = high_water(&progress)?;
+        let events = owned("events", auth.events_inode)?;
+        if events.metadata().map_err(|_| JournalError::Io)?.len() != end
+            || self.offset > end
+            || self.replay.checkpoint()?.cursor > cursor
+            || self.previous.as_ref().is_some_and(|p| p.cursor > cursor)
+        {
+            return Err(JournalError::Progress);
+        }
+        // The committed prefix is append-only. Never hold the producer's
+        // lock during parsing, persistence, policy work or socket I/O.
+        drop(progress);
+        let mut data = vec![0u8; (end - self.offset) as usize];
+        events
+            .read_exact_at(&mut data, self.offset)
+            .map_err(|_| JournalError::Io)?;
+        self.compare_previous()?;
+        for line in data.split_inclusive(|b| *b == b'\n') {
+            let payload = line.strip_suffix(b"\n").ok_or(JournalError::Record)?;
+            let entry: Frame =
+                strict::decode(payload, MAX_LINE).map_err(|_| JournalError::Record)?;
+            if entry.cursor != self.replay.checkpoint()?.cursor + 1 {
+                return Err(JournalError::Progress);
+            }
+            self.replay.apply(&entry, now)?;
+            self.offset += line.len() as u64;
+            self.compare_previous()?;
+        }
+        if self.replay.checkpoint()?.cursor != cursor || self.previous.is_some() {
+            return Err(JournalError::Progress);
+        }
+        self.validated = true;
+        Ok(&self.replay)
+    }
+
+    fn compare_previous(&mut self) -> Result<(), JournalError> {
+        let check = self.replay.checkpoint()?;
+        if let Some(previous) = &self.previous
+            && previous.cursor == check.cursor
+        {
+            if previous != check {
+                return Err(JournalError::Progress);
+            }
+            self.previous = None;
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint(&self) -> Result<&Checkpoint, JournalError> {
+        if !self.validated {
+            return Err(JournalError::Progress);
+        }
+        Ok(self.replay.checkpoint()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Event;
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn t04_progress_rotation_and_unsafe_files() {
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("radius-replay-test-{}", std::process::id())),
+        );
+        let path = &fixture.0;
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let put = |file: &str, bytes: &[u8]| {
+            fs::write(path.join(file), bytes).unwrap();
+            fs::set_permissions(path.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::metadata(path.join(file)).unwrap()
+        };
+        let frame = Frame {
+            schema: 1,
+            cursor: 1,
+            received_ms: 1000,
+            nas_id: "ap".into(),
+            event: Event::NasOn,
+        };
+        let payload = format!("{}\n", serde_json::to_string(&frame).unwrap());
+        let events = put("events", payload.as_bytes());
+        let progress = put("progress", format!("1 {}\n", payload.len()).as_bytes());
+        let origin = Authority {
+            schema: 1,
+            boot: "boot".into(),
+            epoch: "instance-1".into(),
+            unit: "freeradius.service".into(),
+            service_uid: uid.max(1),
+            evidence_gid: gid.max(1),
+            device: events.dev(),
+            events_inode: events.ino(),
+            progress_inode: progress.ino(),
+            clients: BTreeSet::from(["ap".into()]),
+        };
+        if uid == 0 {
+            for file in ["events", "progress"] {
+                rustix::fs::chown(
+                    path.join(file),
+                    Some(rustix::process::Uid::from_raw(1)),
+                    Some(rustix::process::Gid::from_raw(origin.evidence_gid)),
+                )
+                .unwrap();
+            }
+        }
+        put("origin.json", &serde_json::to_vec(&origin).unwrap());
+        let now = Clock {
+            utc_ms: 1001,
+            boot_ms: 1001,
+        };
+        assert!(Journal::at(path, "other", uid, 0, None).is_err());
+        let mut journal = Journal::at(path, "boot", uid, 0, None).unwrap();
+        assert!(journal.checkpoint().is_err());
+        journal.read(path, uid, now).unwrap();
+        let checkpoint = journal.checkpoint().unwrap().clone();
+        assert_eq!(checkpoint.cursor, 1);
+        let mut warm = Journal::at(path, "boot", uid, 0, Some(checkpoint.clone())).unwrap();
+        warm.read(path, uid, now).unwrap();
+        assert_eq!(*warm.checkpoint().unwrap(), checkpoint);
+        let mut corrupt = checkpoint;
+        corrupt.chain = "wrong".into();
+        assert!(
+            Journal::at(path, "boot", uid, 0, Some(corrupt))
+                .unwrap()
+                .read(path, uid, now)
+                .is_err()
+        );
+        put("progress", b"1 0\n");
+        assert!(matches!(
+            journal.read(path, uid, now),
+            Err(JournalError::Progress)
+        ));
+        assert!(journal.checkpoint().is_err());
+        put("progress", format!("1 {}\n", payload.len()).as_bytes());
+        fs::set_permissions(path.join("events"), fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(matches!(
+            journal.read(path, uid, now),
+            Err(JournalError::Origin)
+        ));
+        fs::rename(path.join("events"), path.join("old")).unwrap();
+        put("events", payload.as_bytes());
+        assert!(matches!(
+            journal.read(path, uid, now),
+            Err(JournalError::Rotation | JournalError::Origin)
+        ));
+    }
+}

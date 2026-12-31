@@ -26,8 +26,8 @@ time = { version = "0.3", features = ["parsing", "macros"] }
 thiserror = "2"
 sha2 = "0.11"
 zeroize = "1"
-ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustix = { version = "1", features = ["net", "fs", "time", "process"] }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util", "macros", "sync", "signal"] }
 clap = { version = "4", features = ["derive"] }

@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "issuer": "microsoft_ad-lab",
+  "provider": "microsoft_ad",
+  "endpoint": "192.0.2.11:636",
+  "server_name": "directory1.example.test",
+  "transport": "ldaps",
+  "bind_dn": "cn=policy-reader,ou=services,dc=example,dc=test",
+  "mapping": {
+    "devices": {
+      "dn": "ou=Users,dc=example,dc=test",
+      "scope": "subtree",
+      "class": "user"
+    },
+    "groups": {
+      "dn": "ou=Groups,dc=example,dc=test",
+      "scope": "subtree",
+      "class": "group"
+    },
+    "id": "objectGUID",
+    "enrollment": {
+      "name": "extensionAttribute1",
+      "value": "mab"
+    },
+    "key": "macAddress",
+    "mac": "macAddress",
+    "active": "userAccountControl",
+    "members": "member",
+    "backlinks": "memberOf",
+    "policy": "extensionAttribute2"
+  },
+  "page_size": 500,
+  "timeout_ms": 10000,
+  "replica_lag_ms": 2000,
+  "qualification": "lab-visibility-1"
+}
