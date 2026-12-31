@@ -92,13 +92,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     radius(args.lanrith, args.output)
     radius(args.lanrith, args.output / "matrix", expanded=True)
-    from lanrith.compiler import render
     from lanrith.build.assembly import _write_runtime_command
     from lanrith.build.runtime_files import install_modules
-    from lanrith.compiler.policy import additive_units
+    from lanrith.compiler import render
     from lanrith.compiler.firewall.additive import extension
-    from tests.support.policy.additive import preview, site, translated_site
+    from lanrith.compiler.policy import additive_units
     from lanrith.compiler.translation import translation
+    from tests.support.policy.additive import preview, site, translated_site
 
     translated = translated_site()
     translated_files = render.render(translated)

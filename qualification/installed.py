@@ -5,9 +5,9 @@ import grp
 import json
 import os
 import pwd
+import shutil
 import socket
 import struct
-import shutil
 import subprocess
 import sys
 import time
@@ -226,7 +226,7 @@ def boot(peers):
     k.GROUP = grp.getgrnam("router-policy-ipc").gr_gid
     k.USERS = {role: pwd.getpwnam("router-policy-" + role).pw_uid for role in k.USERS}
     base = k.BASE + Path("/work/counter.nft").read_text()
-    k.provision(dict(schema=1, mode="enforce", installation=k.site()), base=base)
+    k.provision({"schema": 1, "mode": "enforce", "installation": k.site()}, base=base)
     # Reinstall from the actual owner unit, with no residual test elements.
     run("nft", "flush", "ruleset")
     run("systemd-tmpfiles", "--create", "/usr/lib/tmpfiles.d/85-lanrith-additive.conf")
@@ -370,18 +370,19 @@ def test():
         with topology() as peers:
             boot(peers)
         print("POLICY_VM_PASS installed", flush=True)
-    except BaseException:
-        traceback.print_exc()
-        subprocess.run(
-            ["journalctl", "-n", "35", "--no-pager", "--output=cat"], check=False
-        )
-        subprocess.run(
-            ["systemctl", "list-units", "--state=failed", "--no-pager"], check=False
-        )
-        print("POLICY_VM_FAIL", flush=True)
-    sys.stdout.flush()
-    os.sync()
-    ctypes.CDLL(None).reboot(0x4321FEDC)
+    finally:
+        if sys.exception() is not None:
+            traceback.print_exc()
+            subprocess.run(
+                ["journalctl", "-n", "35", "--no-pager", "--output=cat"], check=False
+            )
+            subprocess.run(
+                ["systemctl", "list-units", "--state=failed", "--no-pager"], check=False
+            )
+            print("POLICY_VM_FAIL", flush=True)
+        sys.stdout.flush()
+        os.sync()
+        ctypes.CDLL(None).reboot(0x4321FEDC)
 
 
 if __name__ == "__main__":

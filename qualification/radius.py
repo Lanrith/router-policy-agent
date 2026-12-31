@@ -7,8 +7,8 @@ import os
 import re
 import shutil
 import socket
-import threading
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -232,29 +232,29 @@ def daemon(root):
             yield
         except Exception:
             for entry in log.read_text().splitlines()[-160:]:
-                if any(
-                    word in entry.lower()
-                    for word in (
-                        "failed",
-                        "error",
-                        "timed out",
-                        "timeout",
-                        "access-reject",
-                        "unexpected",
-                        "lanrith_decide:",
-                        "lanrith_receipt:",
-                        "accounting-response",
-                        "invalid",
-                        "could not",
-                        "permission denied",
+                if (
+                    any(
+                        word in entry.lower()
+                        for word in (
+                            "failed",
+                            "error",
+                            "timed out",
+                            "timeout",
+                            "access-reject",
+                            "unexpected",
+                            "lanrith_decide:",
+                            "lanrith_receipt:",
+                            "accounting-response",
+                            "invalid",
+                            "could not",
+                            "permission denied",
+                        )
                     )
+                    and "password" not in entry.lower()
+                    and "secret" not in entry.lower()
                 ):
-                    if (
-                        "password" not in entry.lower()
-                        and "secret" not in entry.lower()
-                    ):
-                        safe = re.sub(r"(?i)[a-f0-9]{32,}", "[redacted]", entry)
-                        print(root.name, safe[:240], flush=True)
+                    safe = re.sub(r"(?i)[a-f0-9]{32,}", "[redacted]", entry)
+                    print(root.name, safe[:240], flush=True)
             raise
         finally:
             process.terminate()

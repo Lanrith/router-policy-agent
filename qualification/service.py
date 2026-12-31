@@ -5,8 +5,8 @@ import json
 import os
 import pwd
 import socket
-import sys
 import struct
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -38,15 +38,15 @@ def digest(data):
 
 def directory(enabled=True, count=1):
     records = {
-        "devices": [dict(id="device-1", key=mac(0), mac=mac(0), active=True)],
+        "devices": [{"id": "device-1", "key": mac(0), "mac": mac(0), "active": True}],
         "groups": [
-            dict(
-                id=f"group-{index:03}",
-                members=["device-1"],
-                document={
+            {
+                "id": f"group-{index:03}",
+                "members": ["device-1"],
+                "document": {
                     "policy": encode({"schema_version": 3, "rules": [RULE]}).decode()
                 },
-            )
+            }
             for index in range(1, count + 1)
         ]
         if enabled
@@ -57,13 +57,13 @@ def directory(enabled=True, count=1):
 
 def submit(records):
     started = k.now()
-    snapshot = dict(
-        schema=1,
-        issuer="testing",
-        started_ms=started["utc_ms"],
-        watermark=dict(authority="b" * 64, content=digest(encode(records))),
-        records=records,
-    )
+    snapshot = {
+        "schema": 1,
+        "issuer": "testing",
+        "started_ms": started["utc_ms"],
+        "watermark": {"authority": "b" * 64, "content": digest(encode(records))},
+        "records": records,
+    }
     watermark = snapshot["watermark"]
     k.mark_verified(
         digest(
@@ -92,15 +92,16 @@ def facts(sequence=1, *, additional=()):
     # Use the owner sampler's schema. An expected VLAN in an Accept
     # cannot stand in for the actual untagged placement from accounting.
     start = k.now()
-    proof = dict(
-        network="lan0",
-        mac=mac(0),
-        generation=sequence,
-        state="current",
-        observed=dict(
-            observed_ms=start["utc_ms"], valid_until_ms=start["utc_ms"] + 65000
-        ),
-    )
+    proof = {
+        "network": "lan0",
+        "mac": mac(0),
+        "generation": sequence,
+        "state": "current",
+        "observed": {
+            "observed_ms": start["utc_ms"],
+            "valid_until_ms": start["utc_ms"] + 65000,
+        },
+    }
     claims = [
         dict(**proof, kind="dhcp", address=endpoint(0, 4)),
         dict(**proof, kind="authenticated_ipv6", address=endpoint(0, 6)),
@@ -110,16 +111,16 @@ def facts(sequence=1, *, additional=()):
         | {"kind": "dhcp", "network": network, "mac": address_mac, "address": address}
         for network, address_mac, address in additional
     )
-    links = dict(verified=["lan0", "lan1"], assignments=[])
+    links = {"verified": ["lan0", "lan1"], "assignments": []}
     k.save(
         k.DATA / "facts.json",
-        dict(
-            schema=2,
-            topology_generation=1,
-            before=dict(**links, sampled=start),
-            addresses=claims,
-            after=dict(**links, sampled=k.now()),
-        ),
+        {
+            "schema": 2,
+            "topology_generation": 1,
+            "before": dict(**links, sampled=start),
+            "addresses": claims,
+            "after": dict(**links, sampled=k.now()),
+        },
         k.GROUP,
     )
 
@@ -153,33 +154,33 @@ def begin(emit, sequence):
     time.sleep(1.04)
     emit(
         "admission",
-        dict(
-            id=ID[16:],
-            mac=mac(0),
-            device_key=mac(0),
-            attachment="camera",
-            placement="fixed",
-            expected_network="lan0",
-            upstream="accept",
-            reject_action="reject",
-            accepted=True,
-            source="upstream",
-        ),
+        {
+            "id": ID[16:],
+            "mac": mac(0),
+            "device_key": mac(0),
+            "attachment": "camera",
+            "placement": "fixed",
+            "expected_network": "lan0",
+            "upstream": "accept",
+            "reject_action": "reject",
+            "accepted": True,
+            "source": "upstream",
+        },
     )
     started = int(time.time())
     emit(
         "start",
-        dict(
-            admission_id=ID,
-            session_id=SESSION,
-            attachment="camera",
-            mac=mac(0),
-            addresses=[endpoint(0, 4), endpoint(0, 6)],
-            vlan=0,
-            event_s=started,
-            delay_s=0,
-            session_s=0,
-        ),
+        {
+            "admission_id": ID,
+            "session_id": SESSION,
+            "attachment": "camera",
+            "mac": mac(0),
+            "addresses": [endpoint(0, 4), endpoint(0, 6)],
+            "vlan": 0,
+            "event_s": started,
+            "delay_s": 0,
+            "session_s": 0,
+        },
     )
     facts(sequence)
     k.refresh()
@@ -220,7 +221,7 @@ def workers():
 
 
 def pending(mode):
-    cfg = dict(schema=1, mode=mode, installation=k.site())
+    cfg = {"schema": 1, "mode": mode, "installation": k.site()}
     if mode == "shadow":
         del cfg["installation"]["migration"]
     k.save(k.CONF / "agent-v1.json", cfg)
@@ -259,23 +260,23 @@ def check_status():
 
 
 def comparison():
-    flow = dict(
-        source=k.grant()["endpoint"],
-        destination=k.grant(index=1)["endpoint"],
-        transport={"udp": {"source": 34422, "destination": 9000}},
-    )
+    flow = {
+        "source": k.grant()["endpoint"],
+        "destination": k.grant(index=1)["endpoint"],
+        "transport": {"udp": {"source": 34422, "destination": 9000}},
+    }
     cases = [
-        dict(
-            name=label,
-            flow=flow,
-            previously_allowed=label == "allow",
-            independent=[label],
-            path_verified=True,
-            translations=[],
-        )
+        {
+            "name": label,
+            "flow": flow,
+            "previously_allowed": label == "allow",
+            "independent": [label],
+            "path_verified": True,
+            "translations": [],
+        }
         for label in ["unmatched", "allow", "deny"]
     ]
-    document = dict(schema=1, owner_revision=k.OWNER, cases=cases)
+    document = {"schema": 1, "owner_revision": k.OWNER, "cases": cases}
     path = Path("/run/compare.json")
     k.save(path, document)
     diff = json.loads(run(k.PREFIX + "status", "compare", str(path)))
@@ -297,7 +298,7 @@ def comparison():
         "explanation",
     )
     document["owner_revision"] = "d" * 64
-    bad = k.request(STATUS, dict(query="compare", input=document), 0)
+    bad = k.request(STATUS, {"query": "compare", "input": document}, 0)
     require(bad.get("restart") and bad.get("error") == "owner_revision", "owner pin")
     return diff["entries"]
 
@@ -312,12 +313,12 @@ def pages_and_outage():
     require(not last["truncated"] and len(last["entries"]) == 10, "end of page")
     response = k.request(
         "/run/router-policy-reconcile/reader-progress.sock",
-        dict(
-            reason={"directory": "tls"},
-            consecutive=1,
-            attempt_ms=k.now()["utc_ms"],
-            retry_boot_ms=k.now()["boot_ms"] + 1000,
-        ),
+        {
+            "reason": {"directory": "tls"},
+            "consecutive": 1,
+            "attempt_ms": k.now()["utc_ms"],
+            "retry_boot_ms": k.now()["boot_ms"] + 1000,
+        },
         k.USERS["reader"],
     )
     require(response["accepted"], "reader notification")
@@ -426,10 +427,10 @@ def blocked_consumer():
 
 def main():
     with topology() as peers:
-        k.provision(dict(schema=1, mode="enforce", installation=k.site()))
+        k.provision({"schema": 1, "mode": "enforce", "installation": k.site()})
         k.initialize()
         prior = history()
-        k.save(k.CONF / "agent-v1.json", dict(schema=1, mode="disabled"))
+        k.save(k.CONF / "agent-v1.json", {"schema": 1, "mode": "disabled"})
         for role, action in [
             ("helper", "serve"),
             ("reader", "serve"),
@@ -489,17 +490,17 @@ def main():
                 time.sleep(0.08)
             emit(
                 "interim",
-                dict(
-                    admission_id=ID,
-                    session_id=SESSION,
-                    attachment="camera",
-                    mac=mac(0),
-                    vlan=0,
-                    addresses=[endpoint(0, 4), endpoint(0, 6)],
-                    event_s=int(time.time()),
-                    delay_s=0,
-                    session_s=1,
-                ),
+                {
+                    "admission_id": ID,
+                    "session_id": SESSION,
+                    "attachment": "camera",
+                    "mac": mac(0),
+                    "vlan": 0,
+                    "addresses": [endpoint(0, 4), endpoint(0, 6)],
+                    "event_s": int(time.time()),
+                    "delay_s": 0,
+                    "session_s": 1,
+                },
             )
             fence = "/run/router-policy-collector/continuity.sock"
             confirmation = k.request(fence, proof, k.USERS["helper"])
@@ -532,7 +533,7 @@ def main():
             interrupted_directory(peers)
             blocked = blocked_consumer()
             t0 = time.monotonic()
-            emit("stop", dict(admission_id=ID, session_id=SESSION))
+            emit("stop", {"admission_id": ID, "session_id": SESSION})
             require(
                 k.request(fence, proof, k.USERS["helper"]) == {"superseded": {}},
                 "unseen stop crossed fence",

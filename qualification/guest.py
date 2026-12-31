@@ -45,8 +45,9 @@ def start():
 if __name__ == "__main__" and os.getpid() == 1:
     try:
         start()
-    except BaseException:
-        traceback.print_exc()
-        print("POLICY_VM_FAIL", flush=True)
-    os.sync()
-    ctypes.CDLL(None).reboot(0x4321FEDC)
+    finally:
+        if sys.exception() is not None:
+            traceback.print_exc()
+            print("POLICY_VM_FAIL", flush=True)
+        os.sync()
+        ctypes.CDLL(None).reboot(0x4321FEDC)

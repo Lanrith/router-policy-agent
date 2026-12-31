@@ -100,7 +100,7 @@ def review():
     original["admission"]["scopes"]["fixed"]["networks"]["devices"] = 23
     path.write_text(json.dumps(original))
     require(
-        subprocess.run(command, capture_output=True).returncode != 0,
+        subprocess.run(command, capture_output=True, check=False).returncode != 0,
         "mismatched VLAN accepted",
     )
     print(

@@ -4,7 +4,7 @@ import json
 import socket
 
 from qualification import kernel as k
-from qualification.network import ask, mac, ip, endpoint, probe, require, run, topology
+from qualification.network import ask, endpoint, ip, mac, probe, require, run, topology
 
 PUBLIC = "203.0.113.44"
 WAN = "lan1"

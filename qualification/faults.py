@@ -8,7 +8,6 @@ import struct
 import subprocess
 import time
 from contextlib import contextmanager
-from pathlib import Path
 
 from qualification import kernel as k
 from qualification.network import probe, require, run, topology
