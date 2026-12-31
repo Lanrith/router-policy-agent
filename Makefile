@@ -5,7 +5,7 @@ WORK ?= target/qualification
 SUITES ?= owner kernel service radius translation tunnel faults
 RPA_CASES ?= 65536
 
-.PHONY: build fmt check test lint security fuzz kernel integration fixtures vm package help
+.PHONY: build fmt check test lint security fuzz kernel integration capacity fixtures vm package help
 ## build: Build the seven Rust commands for Linux
 build:
 	$(CARGO) build --locked --workspace --release
@@ -45,6 +45,11 @@ kernel:
 ## integration: Qualify publication against the paired Lanrith compiler
 integration: kernel
 	python3 qualification/netlink.py --lanrith "$(LANRITH)"
+
+## capacity: Time the example limits on the local CPU and an isolated kernel
+capacity:
+	$(CARGO) test --locked --release -p linux --test capacity t11_example -- --ignored --nocapture
+	python3 qualification/netlink.py --lanrith "$(LANRITH)" --capacity
 
 ## fixtures: Generate the isolated synthetic router configuration
 fixtures:

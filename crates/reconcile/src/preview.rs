@@ -188,8 +188,15 @@ impl Preview {
             self.records,
         )
         .map_err(|_| Incomplete)?;
-        let (grants, report) = recompute(site, profile, &snapshot, &self.bindings, &[], self.now)
-            .map_err(|_| Incomplete)?;
+        let (grants, report) = recompute(
+            site,
+            profile,
+            &crate::compile::Directory::new(snapshot),
+            &self.bindings,
+            &[],
+            self.now,
+        )
+        .map_err(|_| Incomplete)?;
         let cases: Vec<_> = self
             .cases
             .iter()

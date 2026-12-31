@@ -1,5 +1,5 @@
 use crate::{
-    compile::{Report, recompute},
+    compile::{Directory, Report, recompute},
     config::{Config, Installation, Mode},
     state::{History, OwnershipFloor, Store},
 };
@@ -175,7 +175,7 @@ pub struct Engine {
     fence: u64,
     fresh_after: Clock,
     clock: Clock,
-    directory: Option<Snapshot>,
+    directory: Option<Directory>,
     collection: Option<Collection>,
     replacements: BTreeSet<String>,
     previous: Vec<Contribution>,
@@ -226,7 +226,7 @@ impl Engine {
         &self.previous
     }
     pub fn snapshot(&self) -> Option<&Snapshot> {
-        self.directory.as_ref()
+        self.directory.as_ref().map(|d| &d.snapshot)
     }
     pub fn batch(&self) -> Option<&Collection> {
         self.collection.as_ref()
@@ -295,7 +295,7 @@ impl Engine {
             || self
                 .directory
                 .as_ref()
-                .is_some_and(|last| snapshot.started_ms() <= last.started_ms())
+                .is_some_and(|last| snapshot.started_ms() <= last.snapshot.started_ms())
         {
             return Err(Error::Directory);
         }
@@ -304,7 +304,7 @@ impl Engine {
             self.history.directory = Some(snapshot.watermark().clone());
             self.persist()?;
         }
-        self.directory = Some(snapshot);
+        self.directory = Some(Directory::new(snapshot));
         Ok(())
     }
 

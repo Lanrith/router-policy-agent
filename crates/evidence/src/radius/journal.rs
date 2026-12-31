@@ -175,7 +175,9 @@ impl From<&Checkpoint> for Position {
 }
 
 impl Position {
-    pub fn verify(&self, path: &Path) -> Result<(), JournalError> {
+    /// Read the independently authenticated receipt counter. Only the
+    /// collector can establish what happened since a submitted position.
+    pub fn high_water(&self, path: &Path) -> Result<u64, JournalError> {
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .map_err(|_| JournalError::Origin)?;
         let dir = directory(path, 0)?;
@@ -194,10 +196,11 @@ impl Position {
             Some((auth.evidence_gid, auth.device, auth.progress_inode)),
         )?;
         flock(&progress, FlockOperation::NonBlockingLockShared).map_err(|_| JournalError::Busy)?;
-        if high_water(&progress)?.0 != self.cursor {
+        let head = high_water(&progress)?.0;
+        if head < self.cursor {
             return Err(JournalError::Progress);
         }
-        Ok(())
+        Ok(head)
     }
 }
 
@@ -304,6 +307,7 @@ impl Journal {
                 );
                 self.replay.checkpoint.cursor = cursor;
             }
+            self.replay.changed = cursor;
             self.segment = target;
             self.offset = end;
             self.validated = true;

@@ -47,21 +47,52 @@ struct ValidatedGroup<'a> {
     rules: Vec<ValidatedRule>,
 }
 
+struct Parsed {
+    revision: String,
+    rules: Result<Vec<Arc<Rule>>, policy::schema::Invalid>,
+}
+
+/// A per-snapshot parse cache. No timing, applicability or authorization
+/// survives a recomputation, even when no directory data has changed.
+pub(crate) struct Directory {
+    pub snapshot: Snapshot,
+    groups: Vec<Parsed>,
+}
+
+impl Directory {
+    pub fn new(snapshot: Snapshot) -> Self {
+        let groups = snapshot
+            .records()
+            .groups
+            .iter()
+            .map(|g| Parsed {
+                revision: g.document.revision(),
+                rules: g
+                    .document
+                    .parse()
+                    .map(|group| group.rules().iter().cloned().map(Arc::new).collect()),
+            })
+            .collect();
+        Self { snapshot, groups }
+    }
+}
+
 fn groups<'a>(
-    snapshot: &'a Snapshot,
+    source: &'a Directory,
     index: &Index<'_>,
     now: Clock,
     profile: Profile,
     report: &mut Report,
 ) -> Vec<ValidatedGroup<'a>> {
+    let snapshot = &source.snapshot;
     let mut groups = Vec::new();
     let directory = Observation {
         observed_ms: snapshot.started_ms(),
         valid_until_ms: None,
     };
-    for group in &snapshot.records().groups {
+    for (group, cached) in snapshot.records().groups.iter().zip(&source.groups) {
         report.groups += 1;
-        let parsed = match group.document.parse() {
+        let parsed = match &cached.rules {
             Ok(group) => group,
             Err(error) => {
                 report.invalid_groups += 1;
@@ -70,7 +101,7 @@ fn groups<'a>(
             }
         };
         let mut rules = Vec::new();
-        for rule in parsed.rules() {
+        for rule in parsed {
             for risk in rule.warnings() {
                 *report.risk_counts.entry(risk.into()).or_default() += 1;
             }
@@ -85,14 +116,14 @@ fn groups<'a>(
                 continue;
             };
             rules.push(ValidatedRule {
-                rule: Arc::new(rule.clone()),
+                rule: Arc::clone(rule),
                 deadline,
             });
         }
         if !rules.is_empty() {
             groups.push(ValidatedGroup {
                 id: &group.id,
-                revision: group.document.revision(),
+                revision: cached.revision.clone(),
                 members: &group.members,
                 rules,
             });
@@ -186,17 +217,18 @@ fn survivors(
     retained
 }
 
-pub fn recompute(
+pub(crate) fn recompute(
     site: &Installation,
     profile: Profile,
-    snapshot: &Snapshot,
+    source: &Directory,
     bindings: &[Binding],
     previous: &[Contribution],
     now: Clock,
 ) -> Result<(Vec<Contribution>, Report), evidence::binding::Issue> {
     let index = site.topology.index()?;
     let mut report = Report::default();
-    let valid = groups(snapshot, &index, now, profile, &mut report);
+    let snapshot = &source.snapshot;
+    let valid = groups(source, &index, now, profile, &mut report);
     let eligible = candidates(snapshot, bindings, now, profile, &mut report);
     let mut output = Vec::new();
     'all: for group in &valid {

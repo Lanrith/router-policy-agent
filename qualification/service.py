@@ -60,42 +60,32 @@ def directory(enabled=True):
     require(receipt["accepted"], ("directory rejected", receipt))
 
 
-def facts(sequence):
-    start = k.now()["utc_ms"]
-    identity = dict(admission_id=ID, mac=mac(0), link=k.link(0))
-    placement = dict(
-        **identity,
-        nas_id="wired-switch",
-        session_id=SESSION,
-        attachment="camera",
-        observed={"observed_ms": start},
-        ingress_verified=True,
-        delivery_verified=True,
-    )
+def facts(sequence=1):
+    # Use the owner sampler's schema. An expected VLAN in an Accept
+    # cannot stand in for the actual untagged placement from accounting.
+    start = k.now()
     proof = dict(
-        **identity,
+        network="lan0",
+        mac=mac(0),
         generation=sequence,
         state="current",
-        observed=dict(observed_ms=start, valid_until_ms=start + 65000),
+        observed=dict(
+            observed_ms=start["utc_ms"], valid_until_ms=start["utc_ms"] + 65000
+        ),
     )
     claims = [
         dict(**proof, kind="dhcp", address=endpoint(0, 4)),
-        dict(
-            **proof,
-            kind="authenticated_ipv6",
-            address=endpoint(0, 6),
-            link_observed={"observed_ms": start},
-        ),
+        dict(**proof, kind="authenticated_ipv6", address=endpoint(0, 6)),
     ]
+    links = dict(verified=["lan0", "lan1"], assignments=[])
     k.save(
         k.DATA / "facts.json",
         dict(
-            schema=1,
+            schema=2,
             topology_generation=1,
-            sequence=sequence,
-            before=[placement],
-            ownership=claims,
-            after=[placement],
+            before=dict(**links, sampled=start),
+            addresses=claims,
+            after=dict(**links, sampled=k.now()),
         ),
         k.GROUP,
     )
@@ -151,6 +141,7 @@ def begin(emit, sequence):
             attachment="camera",
             mac=mac(0),
             addresses=[endpoint(0, 4), endpoint(0, 6)],
+            vlan=0,
             event_s=int(time.time()),
             delay_s=0,
             session_s=0,
@@ -169,6 +160,7 @@ def wait_for(target, timeout=6):
     last = {}
     while time.monotonic() < end:
         k.refresh()
+        facts()
         last = health()
         if target(last):
             return last
@@ -261,7 +253,7 @@ def main():
                 )
             )
             probe(peers, 0, 4, 9000, False)
-            begin(emit, 2)
+            begin(emit, 1)
             wait_for(
                 lambda s: (
                     s.get("reason") == "verified" and s["report"]["contributions"] == 2
@@ -270,6 +262,41 @@ def main():
             probe(peers, 0, 4, 9000, True)
             probe(peers, 0, 6, 9000, True)
             check_status()
+            # Same binding and advanced session age may cross an existing
+            # proposal without lending its newer timestamp to that proposal.
+            proof = k.proposal(1, [])["position"]
+            end = time.monotonic() + 1.05
+            while time.monotonic() < end:
+                facts()
+                k.refresh()
+                time.sleep(0.08)
+            emit(
+                "interim",
+                dict(
+                    admission_id=ID,
+                    session_id=SESSION,
+                    attachment="camera",
+                    mac=mac(0),
+                    vlan=0,
+                    addresses=[endpoint(0, 4), endpoint(0, 6)],
+                    event_s=int(time.time()),
+                    delay_s=0,
+                    session_s=1,
+                ),
+            )
+            fence = "/run/router-policy-collector/continuity.sock"
+            confirmation = k.request(fence, proof, k.USERS["helper"])
+            require(
+                confirmation and confirmation["cursor"] == proof["cursor"] + 1,
+                "receipt confirmation",
+            )
+            try:
+                k.request(fence, proof, k.USERS["reader"])
+            except (OSError, AssertionError):
+                pass
+            else:
+                raise AssertionError("unauthorized continuity request")
+            probe(peers, 0, 4, 9000, True)
             directory(False)
             wait_for(
                 lambda s: (
@@ -286,6 +313,10 @@ def main():
             probe(peers, 0, 4, 9000, True)
             t0 = time.monotonic()
             emit("stop", dict(admission_id=ID, session_id=SESSION))
+            require(
+                k.request(fence, proof, k.USERS["helper"]) is None,
+                "unseen stop crossed fence",
+            )
             wait_for(
                 lambda s: (
                     s.get("reason") == "verified" and s["report"]["contributions"] == 0

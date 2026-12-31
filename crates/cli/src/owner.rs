@@ -34,6 +34,7 @@ fn listener<T: DeserializeOwned + Send + 'static, R: Serialize + Send + Sync + '
     uid: u32,
     limit: usize,
     reply_limit: usize,
+    reply_budget_ms: u64,
 ) -> Result<Inbox<T, R>> {
     let socket = ipc::bind(path)?;
     let (sender, receiver) = mpsc::channel(1);
@@ -53,7 +54,9 @@ fn listener<T: DeserializeOwned + Send + 'static, R: Serialize + Send + Sync + '
             if sender.send((value, reply)).await.is_err() {
                 break;
             }
-            if let Ok(Ok(result)) = tokio::time::timeout(budget, answer).await {
+            if let Ok(Ok(result)) =
+                tokio::time::timeout(Duration::from_millis(reply_budget_ms), answer).await
+            {
                 let _ = ipc::send(&mut stream, &result, reply_limit, budget).await;
             }
         }
@@ -100,7 +103,9 @@ impl Owner {
     }
 
     async fn submit(&mut self, request: Request) -> Result<Readback> {
-        let budget = (self.profile.timing().withdrawal_ms / 4).clamp(20, 500);
+        // Bound transport separately from the immutable kernel deadline.
+        // The helper rechecks the original anchor around staging and commit.
+        let budget = self.profile.timing().withdrawal_ms.min(5_000);
         Ok(ipc::request(
             ipc::WRITER,
             self.writer.ok_or(Failure::Mode)?,
@@ -320,14 +325,16 @@ pub(crate) async fn serve() -> Result<()> {
         files::account(READER)?,
         MAX_SNAPSHOT,
         1024,
+        profile.timing().installation_ms,
     )?;
     let mut batches = listener::<Update, Ack>(
         ipc::COLLECTION,
         files::account(COLLECTOR)?,
         MAX_BATCH,
         MAX_BATCH,
+        profile.timing().withdrawal_ms.min(5_000),
     )?;
-    let mut queries = listener::<Query, Value>(ipc::STATUS, 0, MAX_CONFIG, status::LIMIT)?;
+    let mut queries = listener::<Query, Value>(ipc::STATUS, 0, MAX_CONFIG, status::LIMIT, 500)?;
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| Failure::Request)?;
     let mut watchdog = tokio::time::interval(Duration::from_millis(

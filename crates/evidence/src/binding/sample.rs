@@ -91,7 +91,7 @@ impl VerifiedLinks<'_> {
         let port = site
             .ports
             .get(&(s.nas_id.as_str(), login.attachment.as_str()))?;
-        if s.receipt_ms > self.sampled.utc_ms {
+        if s.placement_since_ms > self.sampled.utc_ms {
             return None;
         }
         let (network, observed) = if let Some(item) = self.assignments.get(login.id.as_str()) {
@@ -139,11 +139,20 @@ impl VerifiedLinks<'_> {
     }
 }
 
+struct Continuity {
+    lease: u64,
+    admission: String,
+    placement: u64,
+    report: Option<u64>,
+    generation: u64,
+    end: u64,
+}
+
 #[derive(Default)]
 pub struct Episodes {
     // The same lease may persist through several logins. Re-use a generation
     // only for uninterrupted observations of that address and incarnation.
-    current: BTreeMap<IpAddr, (u64, String, u64, u64)>,
+    current: BTreeMap<IpAddr, Continuity>,
 }
 
 impl Episodes {
@@ -205,13 +214,22 @@ impl Episodes {
                 continue;
             };
             let id = &session.admission.id;
+            let report = if row.kind == ProofKind::AuthenticatedIpv6 {
+                session.address_cursors.get(&row.address).copied()
+            } else {
+                None
+            };
             let generation = self
                 .current
                 .get(&row.address)
-                .filter(|(epoch, prior, _, end)| {
-                    row.generation == *epoch && id == prior && *end > first.utc_ms
+                .filter(|old| {
+                    row.generation == old.lease
+                        && *id == old.admission
+                        && old.placement == session.placement_cursor
+                        && old.report == report
+                        && old.end > first.utc_ms
                 })
-                .map_or(first.utc_ms, |(_, _, generation, _)| *generation);
+                .map_or(first.utc_ms, |old| old.generation);
             let state = if duplicates.contains(&row.address)
                 || row.generation == 0
                 || row.observed.observed_ms > last.utc_ms
@@ -223,7 +241,17 @@ impl Episodes {
             if state == State::Current
                 && let Ok(end) = row.observed.end(now, profile)
             {
-                next.insert(row.address, (row.generation, id.clone(), generation, end));
+                next.insert(
+                    row.address,
+                    Continuity {
+                        lease: row.generation,
+                        admission: id.clone(),
+                        placement: session.placement_cursor,
+                        report,
+                        generation,
+                        end,
+                    },
+                );
             }
             facts.ownership.push(Ownership {
                 admission_id: id.clone(),

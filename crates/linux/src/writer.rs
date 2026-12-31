@@ -171,6 +171,9 @@ impl Publish {
         batch: &reconcile::engine::Collection,
         plan: &Proposal,
     ) -> Result<Self, Error> {
+        // Keep each contributor and deadline in reconciliation. Only
+        // identical wire entries can share one encoder and kernel projection.
+        let mut seen = std::collections::HashSet::new();
         Ok(Self {
             schema: 1,
             owner_revision: owner_revision.into(),
@@ -179,6 +182,17 @@ impl Publish {
             position: (&batch.checkpoint).into(),
             grants: plan
                 .surviving()
+                .filter(|grant| {
+                    seen.insert((
+                        &grant.provenance.episode,
+                        &grant.device,
+                        grant.rule.direction(),
+                        grant.rule.peer(),
+                        grant.rule.service(),
+                        grant.deadline.utc_ms(),
+                        grant.deadline.boot_ms(),
+                    ))
+                })
                 .map(Grant::from_contribution)
                 .collect::<Result<_, _>>()?,
         })

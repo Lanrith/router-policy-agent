@@ -1,5 +1,6 @@
 use crate::{
-    Failure, HELPER, MAX_BATCH, MAX_CONFIG, RECONCILER, Result, event, identity, read, service,
+    COLLECTOR, Failure, HELPER, MAX_BATCH, MAX_CONFIG, RECONCILER, Result, event, identity, read,
+    service,
 };
 use clap::{Parser, Subcommand};
 use linux::{
@@ -45,6 +46,7 @@ struct Proof {
     arm: Arm,
     revision: String,
     profile: Profile,
+    collector: u32,
 }
 
 impl Proof {
@@ -94,10 +96,28 @@ impl Proof {
                 return Err(Error::Contract);
             }
         }
-        request
-            .position
-            .verify(Path::new("/run/lanrith-radius"))
+        let position = &request.position;
+        let head = position
+            .high_water(Path::new("/run/lanrith-radius"))
             .map_err(|_| Error::Generation)?;
+        if head > position.cursor {
+            // The writer has no permission to read the journal payload.
+            // Ask its separately authenticated collector for proof that
+            // every intervening frame was a harmless Interim-Update.
+            let proof: Option<evidence::radius::Position> = tokio::runtime::Handle::current()
+                .block_on(ipc::request(
+                    ipc::CONTINUITY,
+                    self.collector,
+                    position,
+                    512,
+                    512,
+                    Duration::from_millis(100),
+                ))
+                .map_err(|_| Error::Generation)?;
+            if !proof.is_some_and(|p| p.epoch == position.epoch && p.cursor >= head) {
+                return Err(Error::Generation);
+            }
+        }
         clock::trusted(self.profile).map_err(|_| Error::Clock)
     }
 }
@@ -134,8 +154,9 @@ async fn serve() -> Result<()> {
     let site = config.installation.ok_or(Failure::Mode)?;
     let mut serial = Serial::resume(Path::new(control::WRITER))?;
     let seal = contract(&site)?;
-    let proof = Proof {
+    let mut proof = Proof {
         started: clock::sample(),
+        collector: files::account(COLLECTOR)?,
         arm: control::require_arm(&site.owner_revision)?,
         revision: site.owner_revision.clone(),
         profile,
@@ -159,7 +180,18 @@ async fn serve() -> Result<()> {
             continue;
         };
         let inspect = matches!(request, Request::Inspect {});
-        let result = match operation(&mut backend, &mut serial, &proof, request) {
+        // There is exactly one owner of the control socket and one
+        // outstanding Netlink operation. Keep the runtime available to
+        // drive a bounded collector proof while the kernel is working.
+        let (next_backend, next_serial, next_proof, result) =
+            tokio::task::spawn_blocking(move || {
+                let answer = operation(&mut backend, &mut serial, &proof, request);
+                (backend, serial, proof, answer)
+            })
+            .await
+            .map_err(|_| Failure::Request)?;
+        (backend, serial, proof) = (next_backend, next_serial, next_proof);
+        let result = match result {
             Ok(result) => result,
             Err(error) => {
                 if !inspect {

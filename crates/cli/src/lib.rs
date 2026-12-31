@@ -140,6 +140,7 @@ pub fn run<T: Parser, F: Future<Output = Result<()>>>(start: impl FnOnce(T) -> F
         }
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(2)
         .enable_all()
         .build();
     match runtime

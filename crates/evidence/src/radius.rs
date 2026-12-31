@@ -188,6 +188,9 @@ pub struct Session {
     pub addresses: BTreeSet<IpAddr>,
     pub duration_s: u64,
     pub receipt_ms: u64,
+    pub placement_since_ms: u64,
+    pub placement_cursor: u64,
+    pub address_cursors: BTreeMap<IpAddr, u64>,
     pub coherent: bool,
 }
 
@@ -204,6 +207,9 @@ pub struct Replay {
     allowed: BTreeSet<String>,
     restart_ms: u64,
     checkpoint: Checkpoint,
+    // Last receipt which was not a verified, identity-preserving refresh.
+    // A collector restart must establish its own baseline.
+    changed: u64,
     seen: VecDeque<String>,
     epochs: BTreeMap<String, u64>,
     down: BTreeSet<String>,
@@ -233,6 +239,7 @@ impl Replay {
             allowed,
             restart_ms,
             checkpoint,
+            changed: 0,
             seen: VecDeque::new(),
             epochs: BTreeMap::new(),
             down: BTreeSet::new(),
@@ -249,6 +256,15 @@ impl Replay {
             return Err(Error::Gap);
         }
         Ok(&self.checkpoint)
+    }
+
+    /// Only an authenticated, already checked series of same-session
+    /// Interim-Updates may pass an outstanding proposal. This is a fence
+    /// check only. It never moves any observation in the proposal.
+    pub fn unchanged_since(&self, position: &Position) -> bool {
+        self.valid
+            && self.checkpoint.epoch == position.epoch
+            && (self.changed..=self.checkpoint.cursor).contains(&position.cursor)
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = &Session> {
@@ -305,6 +321,20 @@ impl Replay {
             return Err(Error::Capacity);
         }
         let nas = &frame.nas_id;
+        let same_session = match &frame.event {
+            Event::Interim(report) => self.sessions.get(&report.admission_id).is_some_and(|old| {
+                old.coherent
+                    && old.nas_id == *nas
+                    && old.session_id == report.session_id
+                    && old.admission.mac == report.mac
+                    && old.admission.attachment == report.attachment
+                    && old.vlan == report.vlan
+                    && old.addresses == report.addresses.iter().copied().collect()
+                    && old.receipt_ms >= self.restart_ms
+                    && old.observed.observed_ms >= self.restart_ms
+            }),
+            _ => false,
+        };
         let outcome = match &frame.event {
             Event::Admission(login) => self.admit(frame, login, now)?,
             Event::Start(report) | Event::Interim(report) => self.account(frame, report, now)?,
@@ -341,6 +371,9 @@ impl Replay {
                 Outcome::Withdrawn
             }
         };
+        if !same_session || !matches!(outcome, Outcome::Observed | Outcome::Duplicate) {
+            self.changed = frame.cursor;
+        }
         if outcome == Outcome::Skew {
             self.skew_count += 1;
         }
@@ -483,7 +516,7 @@ impl Replay {
             observed_ms: at_ms,
             valid_until_ms: limit,
         };
-        let addresses = report.addresses.iter().copied().collect();
+        let addresses: BTreeSet<_> = report.addresses.iter().copied().collect();
         if let Some(session) = self.sessions.get_mut(id) {
             if report.session_s <= session.duration_s || at_ms <= session.observed.observed_ms {
                 return Ok(Outcome::Duplicate);
@@ -496,6 +529,19 @@ impl Replay {
             if matches!((report.vlan,session.vlan),(Some(a),Some(b)) if a!=b) {
                 self.retire(id);
                 return Ok(Outcome::Withdrawn);
+            }
+            // Preserve the original placement through an unchanged refresh.
+            // An intermediate loss and reappearance must change the episode
+            // even if both frames are consumed in one poll.
+            if !session.coherent || session.vlan != report.vlan {
+                session.placement_since_ms = frame.received_ms;
+                session.placement_cursor = frame.cursor;
+            }
+            session
+                .address_cursors
+                .retain(|address, _| addresses.contains(address));
+            for ip in &addresses {
+                session.address_cursors.entry(*ip).or_insert(frame.cursor);
             }
             session.duration_s = report.session_s;
             session.observed = observed;
@@ -514,6 +560,9 @@ impl Replay {
                     started_ms: origin,
                     observed,
                     vlan: report.vlan,
+                    placement_since_ms: frame.received_ms,
+                    placement_cursor: frame.cursor,
+                    address_cursors: addresses.iter().map(|ip| (*ip, frame.cursor)).collect(),
                     addresses,
                     duration_s: report.session_s,
                     receipt_ms: frame.received_ms,

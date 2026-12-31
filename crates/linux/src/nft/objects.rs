@@ -264,13 +264,13 @@ impl Element {
         }
         Ok(())
     }
-    fn encode(&self, role: Role, margin: u64) -> Result<Attributes> {
+    fn encode(&self, role: Role, margin: Option<u64>) -> Result<Attributes> {
         self.validate(role)?;
         let mut data = Attributes::default();
         for (kind, key) in [
             (1, Some(&self.key)),
             (10, self.end.as_ref()),
-            (2, self.value.as_ref()),
+            (2, margin.and(self.value.as_ref())),
         ] {
             if let Some(bytes) = key {
                 let mut container = Attributes::default();
@@ -278,6 +278,9 @@ impl Element {
                 data.nested(kind, container)?;
             }
         }
+        let Some(margin) = margin else {
+            return Ok(data);
+        };
         let timeout = self.until.saturating_sub(clock::boot_ms() + margin);
         if timeout == 0 {
             return Err(Error::ElementTimeout);
@@ -299,6 +302,58 @@ impl Manifest {
         }
         set.push(item);
         Ok(())
+    }
+    /// Reuse only independently observed keys with the exact same value
+    /// and a lifetime still inside the original conservative tolerance.
+    /// Kernel timeouts continue running while the bank is inactive.
+    pub fn changes(
+        &mut self,
+        bank: Bank,
+        role: Role,
+        margin: u64,
+        reserve_until: u64,
+    ) -> Result<(Vec<Element>, Vec<Element>)> {
+        let start = clock::boot_ms();
+        let live = role.dump(bank)?;
+        let finish = clock::boot_ms();
+        let mut old = BTreeMap::new();
+        for item in live {
+            if old
+                .insert((item.key.clone(), item.end.clone()), item)
+                .is_some()
+            {
+                return Err(Error::Verification);
+            }
+        }
+        let mut additions = vec![];
+        for item in self.0.get_mut(&role).into_iter().flatten() {
+            let key = (item.key.clone(), item.end.clone());
+            if old.get(&key).is_some_and(|entry| entry.value == item.value) {
+                let entry = old.remove(&key).ok_or(Error::Verification)?;
+                if valid_duration(item.until, entry.until, start, finish, margin) {
+                    continue;
+                }
+                // Pace optional lease extensions for wide interval maps.
+                // A reused element must cover the next guard with room
+                // to spare, and must still end before its own deadline.
+                // Never pace additions, removals or shorter cutoffs.
+                let upper = finish.saturating_add(entry.until);
+                let lower = start.saturating_add(entry.until);
+                if role.interval()
+                    && additions.len() >= 256
+                    && lower > reserve_until
+                    && upper < item.until
+                {
+                    item.until = item.until.min(upper.saturating_add(margin));
+                    continue;
+                }
+                // A nonexclusive NEWSETELEM renews an identical element's
+                // timeout in place. The bank is unreachable, and a kernel
+                // that did not update it cannot pass readback.
+            }
+            additions.push(item.clone());
+        }
+        Ok((old.into_values().collect(), additions))
     }
     pub fn verify(&self, bank: Bank, margin: u64) -> Result<()> {
         for role in ROLES {
@@ -350,6 +405,18 @@ impl Transaction {
         entries: &[Element],
         margin: u64,
     ) -> Result<()> {
+        self.edit(bank, role, entries, Some(margin))
+    }
+    pub fn remove(&mut self, bank: Bank, role: Role, entries: &[Element]) -> Result<()> {
+        self.edit(bank, role, entries, None)
+    }
+    fn edit(
+        &mut self,
+        bank: Bank,
+        role: Role,
+        entries: &[Element],
+        margin: Option<u64>,
+    ) -> Result<()> {
         if entries.is_empty() || entries.len() > role.capacity() {
             return Err(Error::Capacity);
         }
@@ -359,7 +426,7 @@ impl Transaction {
         }
         let mut attrs = role.selector(bank)?;
         attrs.nested(3, items)?;
-        self.0.elements(role.table() as u8, true, attrs)
+        self.0.elements(role.table() as u8, margin.is_some(), attrs)
     }
     pub fn commit(self) -> Result<u32> {
         self.0.commit()?;

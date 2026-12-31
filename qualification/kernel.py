@@ -149,10 +149,18 @@ def prepare_accounts():
         STORE / "history",
         Path("/run/router-policy-helper"),
         Path("/run/router-policy-reconcile"),
+        Path("/run/router-policy-collector"),
     ):
         path.mkdir(parents=True, exist_ok=True)
         helper = path.name.endswith(("helper", "writer"))
-        os.chown(path, USERS["helper" if helper else "reconcile"], GROUP)
+        role = (
+            "collector"
+            if path.name.endswith("collector")
+            else "helper"
+            if helper
+            else "reconcile"
+        )
+        os.chown(path, USERS[role], GROUP)
         path.chmod(0o750 if str(path).startswith("/run") else 0o700)
 
 

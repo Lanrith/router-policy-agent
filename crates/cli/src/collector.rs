@@ -1,15 +1,21 @@
-use crate::{COLLECTOR, Failure, HISTORY, MAX_BATCH, RECONCILER, Result, event, identity, service};
+use crate::{
+    COLLECTOR, Failure, HELPER, HISTORY, MAX_BATCH, RECONCILER, Result, event, identity, service,
+};
 use clap::{Parser, Subcommand};
 use evidence::{
     binding::{
         self, Facts,
         sample::{Episodes, Sample},
     },
-    radius::{Checkpoint, Journal, JournalError},
+    radius::{Checkpoint, Journal, JournalError, Position},
 };
 use linux::{clock, files, ipc};
 use policy::timing::Profile;
-use reconcile::{config::Installation, engine::Collection, state::Store};
+use reconcile::{
+    config::{Installation, Mode},
+    engine::Collection,
+    state::Store,
+};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
 use tokio::time::{Instant, sleep_until};
@@ -116,14 +122,61 @@ fn evidence(
     })
 }
 
+/// Only the helper may ask for a receipt fence. The reply contains
+/// neither accounting records nor grant data. Run this small listener
+/// while awaiting reconciliation, so an in-flight update can be checked
+/// against the latest authenticated journal without an ACK cycle.
+struct Continuity {
+    socket: tokio::net::UnixListener,
+    helper: u32,
+}
+
+impl Continuity {
+    async fn during<T>(
+        listener: Option<&Self>,
+        journal: &mut Journal,
+        profile: Profile,
+        operation: impl Future<Output = T>,
+    ) -> Result<T> {
+        let Some(listener) = listener else {
+            return Ok(operation.await);
+        };
+        let budget = Duration::from_millis(50);
+        tokio::pin!(operation);
+        loop {
+            let mut client = tokio::select! {
+                biased;
+                complete = &mut operation => return Ok(complete),
+                client = listener.socket.accept() => client.map_err(|_|Failure::Request)?.0,
+            };
+            if ipc::authenticate(&client, listener.helper).is_err() {
+                continue;
+            }
+            let Ok(position) = ipc::receive::<Position>(&mut client, 512, budget).await else {
+                continue;
+            };
+            let current = match journal.poll(Path::new(JOURNAL), clock::trusted(profile)?) {
+                Ok(replay) if replay.unchanged_since(&position) => {
+                    Some(Position::from(journal.checkpoint()?))
+                }
+                Ok(_) | Err(JournalError::Busy) => None,
+                Err(error) => return Err(error.into()),
+            };
+            let _ = ipc::send(&mut client, &current, 512, budget).await;
+        }
+    }
+}
+
 async fn follow(
     site: &Installation,
     profile: Profile,
     server: u32,
     interval: Duration,
+    listener: Option<&Continuity>,
 ) -> Result<()> {
     let restart = clock::trusted(profile)?;
-    let ack = notify(server, Update::Resume {}, interval * 2).await?;
+    let budget = Duration::from_millis(site.timing.withdrawal_ms.min(5_000));
+    let ack = notify(server, Update::Resume {}, budget).await?;
     let mut journal = Journal::open(Path::new(JOURNAL), restart.utc_ms, ack.checkpoint)?;
     let mut episodes = Episodes::default();
     let mut sent = None;
@@ -133,7 +186,8 @@ async fn follow(
             Ok(batch) => {
                 let stamp = (batch.anchor.boot_ms, batch.checkpoint.cursor);
                 if sent != Some(stamp) {
-                    notify(server, Update::Evidence(Box::new(batch)), interval * 2).await?;
+                    let send = notify(server, Update::Evidence(Box::new(batch)), budget);
+                    Continuity::during(listener, &mut journal, profile, send).await??;
                     sent = Some(stamp);
                 }
             }
@@ -146,7 +200,13 @@ async fn follow(
                 return Err(error);
             }
         }
-        sleep_until(start + interval).await;
+        Continuity::during(
+            listener,
+            &mut journal,
+            profile,
+            sleep_until(start + interval),
+        )
+        .await?;
     }
 }
 
@@ -155,12 +215,20 @@ async fn serve() -> Result<()> {
         return Ok(());
     };
     let profile = config.validate()?.ok_or(Failure::Mode)?;
+    let listener = if config.mode == Mode::Enforce {
+        Some(Continuity {
+            socket: ipc::bind(ipc::CONTINUITY)?,
+            helper: files::account(HELPER)?,
+        })
+    } else {
+        None
+    };
     let site = config.installation.ok_or(Failure::Mode)?;
     let server = files::account(RECONCILER)?;
     let interval = Duration::from_millis((site.timing.withdrawal_ms / 6).clamp(20, 250));
     let mut faults = 0_u64;
     loop {
-        if let Err(error) = follow(&site, profile, server, interval).await {
+        if let Err(error) = follow(&site, profile, server, interval, listener.as_ref()).await {
             faults = faults.saturating_add(1);
             if faults.is_power_of_two() {
                 event(&error.to_string(), faults)

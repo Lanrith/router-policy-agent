@@ -167,27 +167,27 @@ impl Active {
         ensure(self.generation)
     }
 
-    fn stage(&mut self, margin: u64) -> Result<()> {
-        let mut clear = Transaction::new(self.generation)?;
+    fn stage(&mut self, margin: u64, reserve_until: u64) -> Result<()> {
         for role in ROLES {
-            if !matches!(role, Role::Window(_)) {
-                clear.clear(self.bank, role)?;
+            if matches!(role, Role::Window(_) | Role::Gate(_) | Role::Revision) {
+                continue;
             }
-        }
-        // A completely empty inactive bank may produce an empty batch.
-        let after = clear.commit()?;
-        if after != self.generation && after != self.generation.wrapping_add(1) {
-            return Err(Error::Generation);
-        }
-        self.generation = after;
-        for (role, items) in &self.manifest.0 {
-            for batch in items.chunks(192) {
-                if clock::boot_ms() + margin >= self.until {
-                    return Err(Error::Staging);
+            let (remove, add) = self
+                .manifest
+                .changes(self.bank, role, margin, reserve_until)?;
+            for (insert, items) in [(false, remove), (true, add)] {
+                for batch in items.chunks(192) {
+                    if clock::boot_ms() + margin >= self.until {
+                        return Err(Error::Staging);
+                    }
+                    let mut tx = Transaction::new(self.generation)?;
+                    if insert {
+                        tx.insert(self.bank, role, batch, margin * 2)?;
+                    } else {
+                        tx.remove(self.bank, role, batch)?;
+                    }
+                    self.generation = advance(self.generation, tx)?;
                 }
-                let mut tx = Transaction::new(self.generation)?;
-                tx.insert(self.bank, *role, batch, margin)?;
-                self.generation = advance(self.generation, tx)?;
             }
         }
         self.manifest.verify(self.bank, margin)?;
@@ -230,7 +230,6 @@ pub struct Backend {
     profile: Profile,
     last: Option<Revision>,
     current: Option<Active>,
-    spare: Option<(Bank, Manifest)>,
 }
 
 impl Backend {
@@ -241,7 +240,6 @@ impl Backend {
             site,
             profile,
             current: None,
-            spare: None,
             last: None,
         })
     }
@@ -254,7 +252,6 @@ impl Backend {
     }
     pub fn clear(&mut self) -> Result<Readback> {
         self.current = None;
-        self.spare = None;
         withdraw(&self.seal)
     }
     pub fn publish(
@@ -278,10 +275,6 @@ impl Backend {
         let plane = Plane::project(request, routes, now, prior.map(|a| &a.plane), issue)?;
         let manifest = plane.manifest()?;
         let bank = self.current.as_ref().map_or(Bank::A, |a| a.bank.other());
-        let unchanged = self
-            .spare
-            .take()
-            .is_some_and(|(saved, items)| saved == bank && items == manifest);
         let until = self
             .profile
             .guard(request.anchor)
@@ -299,11 +292,10 @@ impl Backend {
         // Check pending negative evidence after the independent kernel
         // window is armed and again after any expensive staging.
         check()?;
-        if unchanged {
-            next.manifest.verify(bank, margin)?
-        } else {
-            next.stage(margin)?
-        }
+        next.stage(
+            margin,
+            until.saturating_add(self.profile.timing().withdrawal_ms * 2),
+        )?;
         let fresh = check()?;
         fresh.check(now, self.profile).map_err(|_| Error::Clock)?;
         if fresh.boot_ms + margin >= until
@@ -317,10 +309,7 @@ impl Backend {
         next.activate(margin)?;
         let inspected = next.inspect(margin)?;
         check()?;
-        self.spare = self
-            .current
-            .replace(next)
-            .map(|old| (old.bank, old.manifest));
+        self.current = Some(next);
         Ok(inspected)
     }
 }

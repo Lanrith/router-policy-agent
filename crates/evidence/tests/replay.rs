@@ -525,3 +525,86 @@ fn t04_continuous_accounting_outlives_duplicate_window() {
     assert_eq!(stream.checkpoint().unwrap().cursor, 65_539);
     assert_eq!(stream.sessions().next().unwrap().duration_s, 65_537 * 60);
 }
+
+#[test]
+fn t05_only_unchanged_interims_can_cross_the_commit_boundary() {
+    let mut stream = replay(0);
+    admitted(&mut stream, 1, "a", 100);
+    let initial = Position::from(stream.checkpoint().unwrap());
+    let other = Position {
+        epoch: "another".into(),
+        cursor: initial.cursor,
+    };
+    assert!(!stream.unchanged_since(&other));
+    for (cursor, at) in [(3, 120), (4, 130)] {
+        let update = frame(cursor, at, Event::Interim(report("a", at, at - 100)));
+        stream.apply(&update, now(at)).unwrap();
+        assert!(stream.unchanged_since(&initial));
+    }
+    let mut changed = report("a", 140, 40);
+    changed.addresses.pop();
+    stream
+        .apply(&frame(5, 140, Event::Interim(changed)), now(140))
+        .unwrap();
+    assert!(!stream.unchanged_since(&initial));
+    stream
+        .apply(
+            &frame(6, 150, Event::Interim(report("a", 150, 50))),
+            now(150),
+        )
+        .unwrap();
+    assert!(!stream.unchanged_since(&initial)); // ABA
+    let after = Position::from(stream.checkpoint().unwrap());
+    stream.apply(&frame(7, 151, stop("a")), now(151)).unwrap();
+    assert!(!stream.unchanged_since(&after));
+    assert!(!stream.unchanged_since(&Position {
+        cursor: 100,
+        ..initial
+    }));
+}
+
+#[test]
+fn t04_intervening_ipv6_loss_does_not_retire_ipv4_or_preserve_reacquired_flows() {
+    let site = topology();
+    let site = site.index().unwrap();
+    let profile = Timing::default().validate(60_000).unwrap();
+    let mut stream = replay(0);
+    stream
+        .apply(
+            &frame(1, 100, Event::Admission(login("a", Source::Upstream))),
+            now(100),
+        )
+        .unwrap();
+    let mut episodes = sample::Episodes::default();
+    let mut project = |stream: &Replay, t| {
+        let facts = episodes
+            .correlate(&site, live(t), stream, now(t), profile)
+            .unwrap();
+        verify(&site, &facts, stream, now(t), profile)
+            .unwrap()
+            .bindings
+            .into_iter()
+            .map(|b| (b.endpoint.address.is_ipv6(), b.generation))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    for cursor in 2..=5 {
+        let t = 98 + cursor;
+        let mut value = report("a", t, t - 100);
+        value.vlan = Some(20);
+        if cursor == 4 {
+            value.addresses.clear();
+        }
+        let event = if cursor == 2 {
+            Event::Start(value)
+        } else {
+            Event::Interim(value)
+        };
+        stream.apply(&frame(cursor, t, event), now(t)).unwrap();
+        if cursor == 2 {
+            assert_eq!(project(&stream, 101).len(), 2);
+        }
+    }
+    let current = project(&stream, 104);
+    assert_eq!(current[&false], 101_000);
+    assert_eq!(current[&true], 104_000);
+}

@@ -283,6 +283,13 @@ impl Basis {
         }
         Ok(())
     }
+    fn same_owners(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| match (a, b) {
+            (Some(left), Some(right)) => left.same(right),
+            (None, None) => true,
+            _ => false,
+        })
+    }
     fn continuous_until(&self, prior: &Self) -> u64 {
         let mut overlap = 0;
         for (new, old) in self.0.iter().zip(&prior.0) {
@@ -410,12 +417,13 @@ impl<F: FnMut() -> Result<u32>> Partition<'_, F> {
             } else {
                 (self.issue)()?
             };
-            let delivery =
-                if let Some(cell) = prior.filter(|c| c.region == region && c.basis == basis) {
-                    cell.delivery
-                } else {
-                    (self.issue)()?
-                };
+            let delivery = if let Some(cell) =
+                prior.filter(|c| c.region == region && c.basis.same_owners(&basis))
+            {
+                cell.delivery
+            } else {
+                (self.issue)()?
+            };
             self.cells.push(Cell {
                 region,
                 basis,
