@@ -187,6 +187,53 @@ fn isolated_publication() {
         );
     }
     assert_eq!(backend.clear().unwrap().outcome, Outcome::Empty);
+
+    // An earlier lease runs out after the last sample but before the
+    // activation syscall. The new window still has nearly a second left.
+    // Carrying the old flow ID across that gap would resurrect an exchange.
+    let early = clock::sample();
+    let mut short = grant();
+    short.expires_boot_ms = early.boot_ms + 850;
+    short.expires_ms = early.utc_ms + 850;
+    request.grants = vec![short];
+    routes.sampled = early;
+    request.anchor = early;
+    request.revision.generation = 6;
+    backend
+        .publish(&request, &routes, || Ok(clock::sample()), &mut issue)
+        .unwrap();
+    request.grants = vec![grant()];
+    request.anchor = clock::sample();
+    routes.sampled = request.anchor;
+    request.revision.generation = 7;
+    let mut checks = 0;
+    let result = backend.publish(
+        &request,
+        &routes,
+        || {
+            checks += 1;
+            let sample = clock::sample();
+            if checks == 3 {
+                let delay = (early.boot_ms + 900).saturating_sub(sample.boot_ms);
+                assert!(
+                    delay > 100,
+                    "test did not reach activation before lease expired"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            Ok(sample)
+        },
+        &mut issue,
+    );
+    assert_eq!(checks, 3);
+    assert!(result.is_err(), "late carryover reached activation");
+    assert!(clock::boot_ms() - request.anchor.boot_ms < 1500);
+    assert!(
+        !backend
+            .inspect()
+            .is_ok_and(|v| v.revision == Some(request.revision))
+    );
+    assert_eq!(backend.clear().unwrap().outcome, Outcome::Empty);
 }
 
 #[test]

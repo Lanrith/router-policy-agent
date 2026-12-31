@@ -138,11 +138,21 @@ impl Active {
     // Always arm the inactive bank. Neither gate is reachable yet.
     // A late scheduling wakeup before the actual send is detected from
     // kernel readback, before an activation could expose the bank.
-    fn arm(&mut self, margin: u64) -> Result<()> {
+    fn arm(&mut self, margin: u64, condition: &Element) -> Result<()> {
         let mut tx = Transaction::new(self.generation)?;
         for role in GATES.into_iter().chain(WINDOWS) {
             tx.clear(self.bank, role)?;
         }
+        // A separate, unreachable sentinel makes the last time check a
+        // kernel precondition. A task paused between userspace validation
+        // and send cannot issue a late activation after an evidence gap.
+        tx.clear(self.bank, Role::Revision)?;
+        tx.insert(
+            self.bank,
+            Role::Revision,
+            std::slice::from_ref(condition),
+            margin,
+        )?;
         for role in WINDOWS {
             tx.insert(
                 self.bank,
@@ -152,14 +162,19 @@ impl Active {
             )?;
         }
         self.generation = advance(self.generation, tx)?;
-        for role in WINDOWS {
+        for role in WINDOWS.into_iter().chain([Role::Revision]) {
             let start = clock::boot_ms();
             let proof = role.dump(self.bank)?;
             let [entry] = proof.as_slice() else {
                 return Err(Error::Guard);
             };
-            if entry.key != [0; 4]
-                || !valid_duration(self.until, entry.until, start, clock::boot_ms(), margin)
+            let (expected, until) = if role == Role::Revision {
+                (condition.key.as_slice(), condition.until)
+            } else {
+                (&[0_u8; 4][..], self.until)
+            };
+            if entry.key != expected
+                || !valid_duration(until, entry.until, start, clock::boot_ms(), margin)
             {
                 return Err(Error::Guard);
             }
@@ -194,13 +209,28 @@ impl Active {
         ensure(self.generation)
     }
 
-    fn activate(&mut self, margin: u64) -> Result<()> {
+    fn activate(&mut self, margin: u64, condition: &Element, prior: Option<&Active>) -> Result<()> {
         let mut tx = Transaction::new(self.generation)?;
-        for bank in [Bank::A, Bank::B] {
-            for role in GATES {
-                tx.clear(bank, role)?;
+        // DELSETELEM with an explicit key must succeed in the same batch
+        // as activation. Flushing the set would also succeed on absence.
+        tx.remove(self.bank, Role::Revision, std::slice::from_ref(condition))?;
+        if self.plane.continuity.is_some() {
+            let prior = prior.ok_or(Error::Generation)?;
+            if prior.bank != self.bank.other() {
+                return Err(Error::Generation);
             }
-            tx.clear(bank, Role::Revision)?;
+            for role in WINDOWS.into_iter().chain(GATES) {
+                tx.remove(prior.bank, role, &[Element::plain(vec![0; 4], prior.until)])?;
+            }
+            tx.remove(
+                prior.bank,
+                Role::Revision,
+                &[Element::plain(marker(prior.revision), prior.until)],
+            )?;
+        } else {
+            for role in GATES.into_iter().chain(WINDOWS).chain([Role::Revision]) {
+                tx.clear(self.bank.other(), role)?;
+            }
         }
         let version = Element::plain(marker(self.revision), self.until);
         tx.insert(self.bank, Role::Revision, &[version], margin)?;
@@ -288,7 +318,14 @@ impl Backend {
             plane,
             manifest,
         };
-        next.arm(margin)?;
+        let freshest_commit = request
+            .grants
+            .iter()
+            .map(|grant| now.boot_ms.saturating_add(grant.remaining(now)))
+            .chain(next.plane.continuity)
+            .fold(until, u64::min);
+        let condition = Element::plain(vec![0; 24], freshest_commit);
+        next.arm(margin, &condition)?;
         // Check pending negative evidence after the independent kernel
         // window is armed and again after any expensive staging.
         check()?;
@@ -306,7 +343,7 @@ impl Backend {
         {
             return Err(Error::ActivationTimeout);
         }
-        next.activate(margin)?;
+        next.activate(margin, &condition, prior)?;
         let inspected = next.inspect(margin)?;
         check()?;
         self.current = Some(next);
