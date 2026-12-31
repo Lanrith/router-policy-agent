@@ -12,7 +12,7 @@ def radius(lanrith, output):
     sys.path.insert(0, str(lanrith.absolute()))
     from lanrith.build.assembly import _write_runtime_command
     from lanrith.compiler import render
-    from lanrith.compiler.radius import native, radius
+    from lanrith.compiler.radius import native, observation, radius
     from tests.support.radius.declarations import scoped
 
     secrets = {
@@ -22,6 +22,9 @@ def radius(lanrith, output):
     }
     owner = render.normalize(scoped())
     files = radius.render(owner)
+    files["counter.nft"] = "\n".join(
+        ["table inet lanrith {", *observation.counter(owner), "}", ""]
+    )
     policy = radius.manifest(owner)
     files["etc/freeradius/3.0/clients.conf"] = native.clients_configuration(
         policy, secrets

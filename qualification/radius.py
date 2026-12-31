@@ -5,6 +5,8 @@ import json
 import os
 import re
 import shutil
+import socket
+import threading
 import subprocess
 import time
 from contextlib import contextmanager
@@ -353,13 +355,79 @@ def proof(incarnation):
     )
 
 
+@contextmanager
+def invalid_response(policy):
+    # A local dummy provider returns a truncated response to its only
+    # transaction. It must never qualify as evidence of a timeout.
+    require(os.listdir("/sys/class/net") == ["lo"], "not isolated")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
+        server.settimeout(6)
+        server.bind((policy["proxy"]["address"], 1812))
+        seen = []
+
+        def respond():
+            data, peer = server.recvfrom(4096)
+            seen.append(len(data))
+            server.sendto(b"\x02", peer)
+
+        worker = threading.Thread(target=respond, daemon=True)
+        worker.start()
+        yield
+        worker.join(7)
+        require(len(seen) == 1, "missing upstream transaction")
+
+
+@contextmanager
+def reply_observer():
+    # PID 1 in the test guest takes the place of socket activation.
+    # Use the actual generated rules and exactly the service's read command.
+    subprocess.run(["nft", "-f", "/work/counter.nft"], check=True)
+    unit = Path("/work/usr/lib/systemd/system/lanrith-radius-replies@.service")
+    command = next(
+        line.split("=", 1)[1]
+        for line in unit.read_text().splitlines()
+        if line.startswith("ExecStart=")
+    )
+    require(
+        command == "/usr/sbin/nft -j -a list counter inet lanrith radius_upstream_seen",
+        "unexpected observer",
+    )
+    path = Path("/run/lanrith-radius-replies.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        shutil.chown(path, "root", "freerad")
+        path.chmod(0o660)
+        listener.listen(8)
+        listener.settimeout(0.2)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    client, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with client:
+                    subprocess.run(command.split(), stdout=client, check=True)
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join(2)
+            path.unlink()
+
+
 def main():
     policy = prepare()
     proof("port-a")
-    with daemon(PROXY):
+    with reply_observer(), daemon(PROXY):
         with daemon(UPSTREAM):
             success = login(policy, 1, 5, "Accept", 22)
             account(policy, success)
+            login(policy, 8, 5, "Accept", 22)
             login(policy, 1, 6, "Accept")
             login(policy, 2, 5, "Reject")
             login(policy, 2, 6, "Accept")
@@ -384,6 +452,13 @@ def main():
                 ),
                 "missing local receipt",
             )
+        with invalid_response(policy):
+            login(policy, 8, 5, "Reject")
+            require(
+                journal()[-1]["event"]["admission"]["upstream"] == "invalid",
+                "timeout confusion",
+            )
+        login(policy, 8, 5, "Reject")
         login(policy, 1, 5, "Accept", 22)
         require(
             journal()[-1]["event"]["admission"]["source"] == "outage_cache",
