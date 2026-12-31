@@ -69,18 +69,19 @@ pub enum Role {
     Check(Family),
     Target(Family),
     Source(Family),
-    Relay,
+    Relay(Family),
     Delivery(Family),
     Live,
 }
 
-pub const ROLES: [Role; 17] = [
+pub const ROLES: [Role; 18] = [
     Role::Gate(Table::Inet),
     Role::Gate(Table::Egress),
     Role::Window(Table::Inet),
     Role::Window(Table::Egress),
     Role::Revision,
-    Role::Relay,
+    Role::Relay(Family::V4),
+    Role::Relay(Family::V6),
     Role::Start(Family::V4),
     Role::Start(Family::V6),
     Role::Check(Family::V4),
@@ -106,7 +107,7 @@ impl Role {
         match self {
             Self::Gate(_) | Self::Window(_) | Self::Live => 4,
             Self::Revision => 24,
-            Self::Relay => 8,
+            Self::Relay(_) => 8,
             Self::Start(f) => 16 + 2 * f.size(),
             Self::Check(f) => 20 + 2 * f.size(),
             Self::Source(f) | Self::Delivery(f) => 16 + f.size(),
@@ -124,7 +125,7 @@ impl Role {
             Self::Gate(_) => "gate".into(),
             Self::Window(_) => "window".into(),
             Self::Revision => "version".into(),
-            Self::Relay => "relay".into(),
+            Self::Relay(f) => format!("relay{}", f.digit()),
             Self::Live => "live".into(),
             Self::Start(f) => format!("start{}", f.digit()),
             Self::Check(f) => format!("check{}", f.digit()),

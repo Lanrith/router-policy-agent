@@ -160,11 +160,19 @@ impl Relay {
         )?;
         // A sender may defer its identity check to the physical receiver
         // only for as long as that receiver independently confers a grant.
-        for (endpoint, ingress) in cell.basis.0.iter().zip([path.egress, path.ingress]) {
+        // The same physical link can be on both sides of a translation.
+        // Bind the sender family too, so its proof cannot authorize the
+        // reverse handoff or borrow the other endpoint's deadline.
+        for (endpoint, (ingress, family)) in cell
+            .basis
+            .0
+            .iter()
+            .zip([(path.egress, server), (path.ingress, client)])
+        {
             if let Some(owner) = endpoint {
                 let mut key = cell.delivery.to_ne_bytes().to_vec();
                 key.extend(ingress.to_ne_bytes());
-                out.push(Role::Relay, Element::plain(key, owner.until))?;
+                out.push(Role::Relay(family), Element::plain(key, owner.until))?;
             }
         }
         Ok(())
@@ -278,6 +286,52 @@ mod tests {
             ipv6: "fd00::1".parse().unwrap(),
         }
     }
+    #[test]
+    fn t07_hairpin_handoff_is_family_and_endpoint_specific() {
+        let relay = Relay::new(&mapping(Translation::Nat64));
+        let client = "fd00::1".parse().unwrap();
+        let server = "192.0.2.72".parse().unwrap();
+        let region = Region([
+            Span::one(number(client)),
+            Span::one(number(server)),
+            Span::one(17),
+            Span::one(53),
+        ]);
+        let path = Path {
+            family: Family::V6,
+            ingress: 3,
+            egress: 3,
+            relay: Some(relay),
+        };
+        let identity = |address, until| super::super::Identity {
+            address,
+            until,
+            mac: "02:00:00:01:02:03".parse().unwrap(),
+            episode: "e".repeat(64),
+        };
+        let mut cell = Cell {
+            region,
+            flow: 0xa0000001,
+            delivery: 0xa0000002,
+            basis: Basis([Some(identity(client, 137)), Some(identity(server, 580))]),
+        };
+        let mut manifest = Manifest::default();
+        cell.emit(path, &mut manifest).unwrap();
+        let client_send = Role::Relay(Family::V6);
+        let server_send = Role::Relay(Family::V4);
+        assert_eq!(manifest.0[&client_send][0].until, 580);
+        assert_eq!(manifest.0[&server_send][0].until, 137);
+        assert_eq!(
+            manifest.0[&client_send][0].key,
+            manifest.0[&server_send][0].key
+        );
+        cell.basis.0[0] = None;
+        let mut survivor = Manifest::default();
+        cell.emit(path, &mut survivor).unwrap();
+        assert!(!survivor.0.contains_key(&server_send));
+        assert_eq!(survivor.0[&client_send][0].until, 580);
+    }
+
     #[test]
     fn t07_arbitrary_prefix_exact_encodings_and_icmp_service_semantics() {
         let address = Span::one(number("fd00::1".parse().unwrap()));
