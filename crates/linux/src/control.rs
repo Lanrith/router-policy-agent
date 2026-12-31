@@ -160,7 +160,9 @@ pub fn disabled() -> Result<Disarmed> {
     lock(&dir)?;
     match renameat(&dir, "armed", &dir, "disabled") {
         Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-        Err(_) => return Err(Error::Authority),
+        // The untrusted destination may be obstructed. Absence of the
+        // specific arm file is the persistent interlock.
+        Err(_) => unlinkat(&dir, "armed", AtFlags::empty()).map_err(|_| Error::Authority)?,
     }
     dir.sync_all().map_err(|_| Error::Authority)?;
     if !absent() {
@@ -253,6 +255,30 @@ impl Serial {
         if next == 0 || next > 0x0fffffff {
             return Err(Error::Capacity);
         }
+        // A crash before the reservation rename cannot have issued
+        // any token from that block. The synced ceiling remains decisive.
+        match openat(
+            &dir,
+            "reservation",
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let info = File::from(fd).metadata().map_err(|_| Error::Authority)?;
+                if info.uid() != rustix::process::geteuid().as_raw()
+                    || !info.is_file()
+                    || info.nlink() != 1
+                    || info.len() > 4
+                    || info.mode() & 0o077 != 0
+                {
+                    return Err(Error::Authority);
+                }
+                unlinkat(&dir, "reservation", AtFlags::empty()).map_err(|_| Error::Authority)?;
+                dir.sync_all().map_err(|_| Error::Authority)?;
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(_) => return Err(Error::Authority),
+        }
         Ok(Self {
             dir,
             next,
@@ -275,5 +301,35 @@ impl Serial {
         let token = DYNAMIC | self.next;
         self.next += 1;
         Ok(token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    #[test]
+    fn t08_serial_crash_consumes_committed_blocks_and_rejects_unsafe_debris() {
+        let root = std::env::temp_dir().join(format!("writer-cut-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        Serial::initialize(&root).unwrap();
+        let first = Serial::resume(&root).unwrap().issue().unwrap();
+        let ceiling = fs::read(root.join("ceiling")).unwrap();
+        fs::write(root.join("reservation"), b"x").unwrap();
+        fs::set_permissions(root.join("reservation"), fs::Permissions::from_mode(0o600)).unwrap();
+        let mut restored = Serial::resume(&root).unwrap();
+        assert_eq!(fs::read(root.join("ceiling")).unwrap(), ceiling);
+        assert_eq!(restored.issue().unwrap(), first + 16384);
+        assert!(Serial::resume(&root).is_err());
+        drop(restored);
+        symlink("ceiling", root.join("reservation")).unwrap();
+        assert!(Serial::resume(&root).is_err());
+        assert!(root.join("reservation").is_symlink());
+        fs::remove_dir_all(root).unwrap();
     }
 }

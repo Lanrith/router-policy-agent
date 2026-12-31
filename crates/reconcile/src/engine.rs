@@ -288,11 +288,9 @@ impl Engine {
             .validate(&self.site.issuer, self.history.directory.as_ref())
             .map_err(|_| Error::Directory)?;
         if snapshot.watermark().authority != self.site.directory_authority
-            || snapshot.started_ms()
-                < self
-                    .fresh_after
-                    .utc_ms
-                    .saturating_sub(self.profile.timing().source_lag_ms)
+            // The adapter already deducted the maximum replica lag. A
+            // pre-barrier snapshot cannot be used on a fresh arm.
+            || snapshot.started_ms() < self.fresh_after.utc_ms
             || snapshot.started_ms() > now.utc_ms
             || self
                 .directory
@@ -378,9 +376,12 @@ impl Engine {
         }
         // The collector also requires a current confirmation. This independent
         // barrier covers a restarted reconciler with a still-running collector.
-        batch
-            .bindings
-            .retain(|b| b.observations[0].observed_ms >= self.fresh_after.utc_ms);
+        batch.bindings.retain(|binding| {
+            binding
+                .observations
+                .iter()
+                .all(|observation| observation.observed_ms >= self.fresh_after.utc_ms)
+        });
         self.replacements
             .extend(update_ownership(&mut history, &mut batch.bindings)?);
         history.topology_generation = batch.topology_generation;

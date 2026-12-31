@@ -418,7 +418,9 @@ fn t04_t08_journal_origin_change_withdraws_and_fences_earlier_epochs() {
     new.checkpoint.epoch = "replacement".into();
     new.bindings[0].generation = 2;
     new.bindings[0].admission_id = "new".into();
-    new.bindings[0].observations[0].observed_ms = at(3).utc_ms;
+    for proof in &mut new.bindings[0].observations {
+        proof.observed_ms = at(3).utc_ms;
+    }
     engine.collect(new, at(3)).unwrap();
     assert_eq!(engine.prepare(at(3)).unwrap().desired.len(), 1);
     assert_eq!(engine.collect(sample(4), at(4)), Err(Error::Collection));
@@ -452,7 +454,9 @@ fn t08_durable_ack_before_first_read_and_no_write_on_identical_refresh() {
     assert!(owner.current().is_empty());
     owner.directory(snapshot(3, vec![valid()]), at(3)).unwrap();
     let mut fresh = sample(4);
-    fresh.bindings[0].observations[0].observed_ms = at(4).utc_ms;
+    for proof in &mut fresh.bindings[0].observations {
+        proof.observed_ms = at(4).utc_ms;
+    }
     owner.collect(fresh.clone(), at(4)).unwrap();
     let one = owner.prepare(at(4)).unwrap();
     let revision = one.revision;
@@ -470,4 +474,86 @@ fn t08_durable_ack_before_first_read_and_no_write_on_identical_refresh() {
     assert!(restarted.current().is_empty());
     drop(restarted);
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn t08_interrupted_transactions_recover_only_the_committed_negative_floor() {
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!("policy-cut-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    Store::initialize(&root, 42).unwrap();
+    let prior = fs::read(root.join("state")).unwrap();
+    let prior_floor = fs::read(root.join("floor")).unwrap();
+    let (mut store, mut next) = Store::resume(&root).unwrap();
+    next.journal = Some(sample(10).checkpoint);
+    next.generation = 5;
+    store.persist(&next).unwrap();
+    drop(store);
+    let target = fs::read(root.join("state")).unwrap();
+    let floor = fs::read(root.join("floor")).unwrap();
+    let put = |name: &str, data: &[u8]| {
+        fs::write(root.join(name), data).unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    for (index, staged, hash) in [
+        (&prior_floor, &target[..3], &floor[..0]),
+        (&prior_floor, &target[..], &floor[..12]),
+        (&prior_floor, &target[..], &floor[..]),
+        (&floor, &target[..], &floor[..0]),
+    ] {
+        put("state", &prior);
+        put("floor", index);
+        put("staged", staged);
+        if !hash.is_empty() {
+            put("next-floor", hash);
+        }
+        let (store, restored) = Store::resume(&root).unwrap();
+        assert_eq!(restored.generation, if index == &floor { 5 } else { 0 });
+        assert_eq!(restored.journal.is_some(), index == &floor);
+        assert!(!root.join("staged").exists());
+        assert!(!root.join("next-floor").exists());
+        drop(store);
+        assert_eq!(Store::resume(&root).unwrap().1, restored);
+    }
+
+    put("state", &prior);
+    put("staged", &target[..5]);
+    assert!(Store::resume(&root).is_err());
+    put("floor", &prior_floor);
+    symlink("state", root.join("next-floor")).unwrap();
+    assert!(Store::resume(&root).is_err());
+    assert_eq!(fs::read(root.join("state")).unwrap(), prior);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn t08_rearm_cannot_inherit_a_previously_started_read_or_one_stale_proof() {
+    for old in 0..4 {
+        let mut owner = engine(4);
+        let plan = prepared(&mut owner, 1, vec![valid()]);
+        owner.finish(plan, at(1), None).unwrap();
+        owner.invalidate_clock(at(3));
+        assert_eq!(
+            owner.directory(snapshot(2, vec![valid()]), at(4)),
+            Err(Error::Directory)
+        );
+        owner.directory(snapshot(5, vec![valid()]), at(5)).unwrap();
+        let mut batch = sample(6);
+        for proof in &mut batch.bindings[0].observations {
+            proof.observed_ms = at(6).utc_ms;
+        }
+        batch.bindings[0].observations[old].observed_ms = at(2).utc_ms;
+        owner.collect(batch.clone(), at(6)).unwrap();
+        let denied = owner.prepare(at(6)).unwrap();
+        assert!(denied.desired.is_empty());
+        owner.finish(denied, at(6), None).unwrap();
+        batch.bindings[0].observations[old].observed_ms = at(7).utc_ms;
+        batch.bindings[0].generation += 1;
+        batch.facts_sequence += 1;
+        batch.anchor = at(7);
+        owner.collect(batch, at(7)).unwrap();
+        assert_eq!(owner.prepare(at(7)).unwrap().surviving().count(), 1);
+    }
 }

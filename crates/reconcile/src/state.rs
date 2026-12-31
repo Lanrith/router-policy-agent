@@ -148,17 +148,26 @@ impl Store {
         })
     }
 
-    fn load(&self, name: &str) -> Result<Vec<u8>, Error> {
-        let data = File::from(
-            openat(
-                &self.dir,
-                name,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )
-            .map_err(|_| Error::Io)?,
-        );
+    fn open_file(&self, name: &str) -> Result<Option<File>, Error> {
+        let data = match openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(_) => return Err(Error::Unsafe),
+        };
         private(&data)?;
+        if !data.metadata().map_err(|_| Error::Io)?.is_file() {
+            return Err(Error::Unsafe);
+        }
+        Ok(Some(data))
+    }
+
+    fn load(&self, name: &str) -> Result<Vec<u8>, Error> {
+        let data = self.open_file(name)?.ok_or(Error::Io)?;
         let mut bytes = Vec::new();
         data.take(MAX_STATE as u64 + 1)
             .read_to_end(&mut bytes)
@@ -181,18 +190,42 @@ impl Store {
         store.dir.sync_all().map_err(|_| Error::Io)
     }
 
-    pub fn resume(path: &Path) -> Result<(Self, History), Error> {
-        let mut store = Self::lock(path)?;
-        let bytes = store.load("state")?;
-        let floor = store.load("floor")?;
-        if floor != digest(&bytes).as_bytes() {
-            return Err(Error::Rollback);
-        }
-        let envelope: Envelope = strict::decode(&bytes, MAX_STATE).map_err(|_| Error::Corrupt)?;
+    fn decode(bytes: &[u8]) -> Result<History, Error> {
+        let envelope: Envelope = strict::decode(bytes, MAX_STATE).map_err(|_| Error::Corrupt)?;
         let state = envelope.state;
         state.validate()?;
         if Self::serialize(&state)? != bytes {
             return Err(Error::Corrupt);
+        }
+        Ok(state)
+    }
+
+    pub fn resume(path: &Path) -> Result<(Self, History), Error> {
+        let mut store = Self::lock(path)?;
+        let bytes = store.load("state")?;
+        let floor = store.load("floor")?;
+        let mut state = Self::decode(&bytes)?;
+        if floor != digest(&bytes).as_bytes() {
+            // The floor rename is the commit point. Only the complete
+            // pre-synced successor with that exact digest may be installed.
+            let staged = store.load("staged").map_err(|_| Error::Rollback)?;
+            if floor != digest(&staged).as_bytes() {
+                return Err(Error::Rollback);
+            }
+            let next = Self::decode(&staged)?;
+            if next.writer_epoch != state.writer_epoch || next.generation <= state.generation {
+                return Err(Error::Rollback);
+            }
+            store.commit("staged", "state")?;
+            state = next;
+        }
+        // No staged data is authority before the floor commits. A partial
+        // write cannot obstruct the next withdrawal after a process crash.
+        for name in ["next-floor", "staged"] {
+            if store.open_file(name)?.is_some() {
+                unlinkat(&store.dir, name, AtFlags::empty()).map_err(|_| Error::Io)?;
+                store.dir.sync_all().map_err(|_| Error::Io)?;
+            }
         }
         store.epoch = state.writer_epoch;
         store.generation = state.generation;
@@ -227,17 +260,13 @@ impl Store {
             .map_err(|_| Error::Io)
     }
 
-    fn replace(&mut self, name: &str, bytes: &[u8]) -> Result<(), Error> {
-        self.create("staged", bytes)?;
-        if renameat(&self.dir, "staged", &self.dir, name).is_err() {
-            let _ = unlinkat(&self.dir, "staged", AtFlags::empty());
-            return Err(Error::Io);
-        }
+    fn commit(&self, staged: &str, name: &str) -> Result<(), Error> {
+        renameat(&self.dir, staged, &self.dir, name).map_err(|_| Error::Io)?;
         self.dir.sync_all().map_err(|_| Error::Io)
     }
 
-    /// Reserve the next floor first. An interruption between the two
-    /// renames leaves a visible mismatch, never a usable older cursor.
+    /// Durably prepare both files before committing the new negative floor.
+    /// A crash leaves either the old complete pair or a verifiable successor.
     pub fn persist(&mut self, state: &History) -> Result<(), Error> {
         if self.failed || state.writer_epoch != self.epoch || state.generation <= self.generation {
             return Err(Error::Rollback);
@@ -245,8 +274,11 @@ impl Store {
         self.failed = true;
         state.validate()?;
         let bytes = Self::serialize(state)?;
-        self.replace("floor", digest(&bytes).as_bytes())?;
-        self.replace("state", &bytes)?;
+        self.create("staged", &bytes)?;
+        self.create("next-floor", digest(&bytes).as_bytes())?;
+        self.dir.sync_all().map_err(|_| Error::Io)?;
+        self.commit("next-floor", "floor")?;
+        self.commit("staged", "state")?;
         self.generation = state.generation;
         self.failed = false;
         Ok(())

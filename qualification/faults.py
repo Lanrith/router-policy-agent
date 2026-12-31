@@ -132,8 +132,15 @@ def main():
             accepted(peers, False)
             k.publish(7, [k.grant()])
             accepted(peers, True)
-            run(RECOVER, "disable")
+            # Obstruct persistence of the final receipt. The command must
+            # fail visibly while still trying the independent kernel path.
+            blocked = k.STORE / "withdrawn"
+            blocked.mkdir()
+            require(failure(RECOVER, "disable") == "writer_authority", "false success")
+            require(not empty()["armed"], "failed receipt prevented withdrawal")
             accepted(peers, False)
+            blocked.rmdir()
+            run(RECOVER, "disable")
 
         empty()
         require(not (k.STORE / "armed").exists(), "disabled interlock")
