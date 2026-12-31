@@ -8,14 +8,12 @@ import pwd
 import shutil
 import socket
 import struct
-import subprocess
 import sys
 import time
-import traceback
 from pathlib import Path
 
+from qualification import diagnostics, service
 from qualification import kernel as k
-from qualification import service
 from qualification.network import probe, require, run, topology
 
 UNIT = "policy-test.service"
@@ -260,12 +258,9 @@ def boot(peers):
             "3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         )[1]
         data = channel.makefile("rb").read(4097)
+        require(0 < len(data) <= 4096, "counter response size")
         print(
-            "systemd counter",
-            uid,
-            round(time.monotonic() - start, 3),
-            data[:410],
-            flush=True,
+            "counter elapsed ms", round((time.monotonic() - start) * 1000), flush=True
         )
     observation = run(
         "setpriv",
@@ -275,7 +270,6 @@ def boot(peers):
         "/usr/lib/lanrith/radius-admission",
         "observe",
     )
-    print("systemd admission observer", observation, flush=True)
     emit = service.evidence_source()
     k.initialize()
     ctl("start", "router-policy-start.target")
@@ -355,7 +349,7 @@ def boot(peers):
     )
     require(
         uid == 0 and "Tmp-String-7" in observation and "unverified" not in observation,
-        ("no RADIUS proof", observation),
+        "no observer proof",
     )
 
 
@@ -371,14 +365,8 @@ def test():
             boot(peers)
         print("POLICY_VM_PASS installed", flush=True)
     finally:
-        if sys.exception() is not None:
-            traceback.print_exc()
-            subprocess.run(
-                ["journalctl", "-n", "35", "--no-pager", "--output=cat"], check=False
-            )
-            subprocess.run(
-                ["systemctl", "list-units", "--state=failed", "--no-pager"], check=False
-            )
+        if (error := sys.exception()) is not None:
+            diagnostics.report(error)
             print("POLICY_VM_FAIL", flush=True)
         sys.stdout.flush()
         os.sync()

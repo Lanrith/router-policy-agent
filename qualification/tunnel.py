@@ -158,43 +158,37 @@ def main():
         k.initialize()
         for version in (4, 6):
             probe(peers, 0, version, 9000, False, 0.3, 35000 + version, target(version))
-        try:
-            with k.daemon("helper", "serve", k.SOCK):
-                exercise(peers, 6, 1)
-                exercise(peers, 4, 10)
-                for name in ("fixture_dnat", "fixture_snat", "tp_access"):
-                    rows = json.loads(
-                        run("nft", "-j", "list", "chain", "inet", "lanrith", name)
-                    )
-                    counts = [
-                        expr["counter"]["packets"]
-                        for row in rows["nftables"]
-                        for expr in row.get("rule", {}).get("expr", [])
-                        if "counter" in expr
-                    ]
-                    require(
-                        counts and all(counts),
-                        ("unexercised translation", name, counts),
-                    )
-                    print(json.dumps({"chain": name, "packets": counts}), flush=True)
-                tcp = k.grant(0, 4, service={"tcp": [{"from": 8443, "to": 8443}]})
-                k.publish(18, [tcp], project)
-                probe(
-                    peers,
-                    0,
-                    4,
-                    8443,
-                    False,
-                    0.3,
-                    38911,
-                    "203.0.113.60",
-                    delivered_port=443,
+        with k.daemon("helper", "serve", k.SOCK):
+            exercise(peers, 6, 1)
+            exercise(peers, 4, 10)
+            for name in ("fixture_dnat", "fixture_snat", "tp_access"):
+                rows = json.loads(
+                    run("nft", "-j", "list", "chain", "inet", "lanrith", name)
                 )
-        except BaseException:
-            for chain in ("tp_transit", "tp_access"):
-                print(run("nft", "list", "chain", "inet", "lanrith", chain), flush=True)
-            print(run("conntrack", "-L"), flush=True)
-            raise
+                counts = [
+                    expr["counter"]["packets"]
+                    for row in rows["nftables"]
+                    for expr in row.get("rule", {}).get("expr", [])
+                    if "counter" in expr
+                ]
+                require(
+                    counts and all(counts),
+                    ("unexercised translation", name, counts),
+                )
+                print(json.dumps({"chain": name, "packets": counts}), flush=True)
+            tcp = k.grant(0, 4, service={"tcp": [{"from": 8443, "to": 8443}]})
+            k.publish(18, [tcp], project)
+            probe(
+                peers,
+                0,
+                4,
+                8443,
+                False,
+                0.3,
+                38911,
+                "203.0.113.60",
+                delivered_port=443,
+            )
         for version in (4, 6):
             probe(peers, 0, version, 9000, False, 0.3, 34500 + version, target(version))
     print("T07 TAYGA NAT64 and NAT46 passed", flush=True)

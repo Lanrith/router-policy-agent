@@ -439,6 +439,7 @@ def execute(args):
             ROOT / "Cargo.toml",
             ROOT / "rust-toolchain.toml",
             *sorted((ROOT / "crates").rglob("*.rs")),
+            *sorted((ROOT / "crates").rglob("Cargo.toml")),
         ]
     }
     phases = COLD_BOOTS if args.suite == "rollback" else ("",)
@@ -452,6 +453,7 @@ def execute(args):
     console = prefix.with_suffix(".log")
     success = False
     with console.open("w+b") as log, history_volume(args.suite) as volume:
+        os.fchmod(log.fileno(), 0o600)
         for phase in phases:
             start = log.tell()
             proc = boot(args, log, shift, phase, volume)
@@ -472,7 +474,9 @@ def execute(args):
         json.dumps(result, sort_keys=True) + "\n"
     )
     if not success:
-        raise RuntimeError("\n".join(lines[-40:]))
+        raise RuntimeError(
+            f"Offline {args.suite} check failed. Review the private guest receipt."
+        )
     print(json.dumps(result))
 
 

@@ -5,7 +5,6 @@ import ctypes
 import os
 import subprocess
 import sys
-import traceback
 from pathlib import Path
 
 
@@ -48,8 +47,11 @@ if __name__ == "__main__" and os.getpid() == 1:
     try:
         start()
     finally:
-        if sys.exception() is not None:
-            traceback.print_exc()
+        if (error := sys.exception()) is not None:
+            sys.path.insert(0, "/")
+            from qualification.diagnostics import report
+
+            report(error)
             print("POLICY_VM_FAIL", flush=True)
         os.sync()
         ctypes.CDLL(None).reboot(0x4321FEDC)

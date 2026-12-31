@@ -103,7 +103,9 @@ def daemon(*args):
             yield
             require(child.poll() is None, ("unexpected exit", args[0]))
         except Exception:
-            print(logfile.name, logfile.read_text()[-900:], flush=True)
+            print(
+                json.dumps({"service_failures": r.failure_counts(logfile)}), flush=True
+            )
             raise
         finally:
             if child.poll() is None:
@@ -275,13 +277,8 @@ def wait(count, login=None, reason=None, timeout=6):
             ):
                 return
         time.sleep(0.09)
-    print(
-        "latest observations",
-        (k.DATA / "facts.json").read_text()[:1024],
-        rows[-2:],
-        flush=True,
-    )
-    raise AssertionError(("installation", count, reason, health))
+    print(json.dumps({"observations": len(rows)}), flush=True)
+    raise AssertionError("installation not observed")
 
 
 def member(enabled=True, camera=False):

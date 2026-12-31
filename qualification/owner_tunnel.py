@@ -306,14 +306,8 @@ def main():
             data["interfaces"],
         )
         k.initialize()
-        try:
-            with k.daemon("helper", "serve", k.SOCK):
-                exercise(peers, data, 6, 1, v6)
-                exercise(peers, data, 4, 20, v4)
-        except BaseException:
-            for name in ("tp_access", "tp_boundary", "tp_transit"):
-                print(run("nft", "list", "chain", "inet", "lanrith", name), flush=True)
-            print(run("conntrack", "-L"), flush=True)
-            raise
+        with k.daemon("helper", "serve", k.SOCK):
+            exercise(peers, data, 6, 1, v6)
+            exercise(peers, data, 4, 20, v4)
         run(k.PREFIX + "recover", "verify")
     print("T07 owner VLANs, live map verification and TAYGA passed", flush=True)
