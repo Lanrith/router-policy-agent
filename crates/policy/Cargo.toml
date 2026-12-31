@@ -1,0 +1,17 @@
+[package]
+name = "policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+ipnet.workspace = true
+thiserror.workspace = true
+unicode-general-category = "1"
