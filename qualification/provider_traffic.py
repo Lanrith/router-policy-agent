@@ -17,10 +17,21 @@ def sensor(peers, expected=True):
         peers[1], "probe", 4, SERVICE, 0.08, 45678, endpoint(0, 4), SENSOR
     )
     received = ask(peers[0], "delivery", token)
-    for path in [received, replies]:
-        require(
-            9001 in path and ((SERVICE in path) == expected),
-            ("independent service", token, path, expected),
+    if any(
+        9001 not in path or (SERVICE in path) != expected
+        for path in [received, replies]
+    ):
+        raise AssertionError(
+            (
+                "independent service",
+                token,
+                received,
+                replies,
+                expected,
+                k.now(),
+                service.health(),
+                k.request(service.STATUS, {"query": "audit"}, 0),
+            )
         )
 
 
