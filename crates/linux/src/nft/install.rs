@@ -32,7 +32,7 @@ fn ensure(expected: u32) -> Result<()> {
     Ok(())
 }
 
-fn marker(rev: Revision) -> Vec<u8> {
+pub(super) fn marker(rev: Revision) -> Vec<u8> {
     [
         rev.writer_epoch.to_be_bytes(),
         rev.generation.to_be_bytes(),

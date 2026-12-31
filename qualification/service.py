@@ -311,6 +311,42 @@ def pages_and_outage():
         raise AssertionError("accepted mutation on read-only socket")
 
 
+def verify_ledger(peers, retired):
+    # The two probes each included an independent positive control with
+    # verified request and reply. A residual record is never a delivery.
+    start = k.now()["boot_ms"]
+    for version in [4, 6]:
+        probe(peers, 0, version, 9000, not retired)
+    k.save(
+        k.DATA / "canaries.json",
+        {
+            "schema": 1,
+            "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "owner_revision": k.OWNER,
+            "start_ms": start,
+            "end_ms": k.now()["boot_ms"],
+            "sent": 2,
+            "delivered": 2,
+            "replied": 2,
+        },
+    )
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        k.refresh()
+        facts()
+        view = json.loads(run(k.PREFIX + "status", "health"))
+        if view["orphaned_flows"] != "unknown":
+            require(view["canaries"]["state"] == "pass", "independent control")
+            require(
+                view["flow_ledger"]["records"] == 2
+                and view["orphaned_flows"] == (2 if retired else 0),
+                ("ledger", view["flow_ledger"]),
+            )
+            return
+        time.sleep(0.04)
+    raise AssertionError(("missing flow accounting", view["installation"]))
+
+
 def blocked_consumer():
     client = socket.socket(socket.AF_UNIX)
     client.settimeout(1)
@@ -372,8 +408,7 @@ def main():
                     s.get("reason") == "verified" and s["report"]["contributions"] == 2
                 )
             )
-            probe(peers, 0, 4, 9000, True)
-            probe(peers, 0, 6, 9000, True)
+            verify_ledger(peers, False)
             check_status()
             require(comparison() == expected, "shadow/enforce disagreement")
             # Same binding and advanced session age may cross an existing
@@ -418,7 +453,7 @@ def main():
                     s.get("reason") == "verified" and s["report"]["contributions"] == 0
                 )
             )
-            probe(peers, 0, 4, 9000, False)
+            verify_ledger(peers, True)
             directory()
             wait_for(
                 lambda s: (

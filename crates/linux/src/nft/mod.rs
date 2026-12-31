@@ -1,6 +1,7 @@
 //! Only the owner provisions chains, maps, sets and hooks.
 pub mod install;
 pub(crate) mod objects;
+pub mod observation;
 pub mod plane;
 pub mod seal;
 mod wire;

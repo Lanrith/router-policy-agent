@@ -1,6 +1,7 @@
 use crate::{Failure, MAX_CONFIG, RECONCILER, Result, config, identity, output, read};
 mod comparison;
 mod joins;
+mod observations;
 use crate::reader::Progress;
 use clap::{Parser, Subcommand};
 use comparison::Comparison;
@@ -332,7 +333,7 @@ pub async fn start(options: Options) -> Result<()> {
             "installation":"unverified","packet_observation":"unknown"}),
         );
     }
-    let response: Value = ipc::request(
+    let mut response: Value = ipc::request(
         ipc::STATUS,
         files::account(RECONCILER)?,
         &query,
@@ -342,6 +343,9 @@ pub async fn start(options: Options) -> Result<()> {
     )
     .await?;
     let success = response.get("error").is_none();
+    if success && matches!(query, Query::Health {}) && identity("root").is_ok() {
+        observations::enrich(&config, &mut response);
+    }
     output(&response)?;
     if success {
         Ok(())
