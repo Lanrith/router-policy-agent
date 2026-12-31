@@ -164,28 +164,43 @@ def exercise(path, peers):
         wait(peers, "device deletion", 0, delete(DEVICE))
 
 
-def main():
+@contextmanager
+def fixture():
+    """Expose only loopback LDAPS to the real Rust reader in this guest."""
     isolated()
     os.environ["PATH"] = str(RUNTIME / "bin") + ":" + os.environ["PATH"]
     p.ROOT = RUNTIME
     p.READER = Path(k.PREFIX + "reader")
     with TemporaryDirectory(dir="/run") as tmp:
         path = Path(tmp)
-        with p.openldap(path, RUNTIME) as config, topology() as peers:
+        with p.openldap(path, RUNTIME) as config:
             config.update(timeout_ms=2800, page_size=2)
-            site = k.site()
-            site.update(
-                issuer=config["issuer"],
-                directory_authority=p.check(path, config, (3, 3, 0)),
-                timing={"directory_ms": 3000, "read_ms": 2800, "source_lag_ms": 0},
-            )
-            k.provision({"schema": 1, "mode": "enforce", "installation": site})
-            k.initialize()
-            k.save(k.CONF / "reader-v1.json", config, k.GROUP)
-            credential(path / "ca.pem", "ca.pem")
-            credential(path / "bind", "bind-password")
-            emit = service.evidence_source()
-            with k.daemon("helper", "serve", k.SOCK), service.workers():
-                service.begin(emit, 1)
-                with samples():
-                    exercise(path, peers)
+            yield path, config
+
+
+def setup(site, path, config, *, interval=3000):
+    site.update(
+        issuer=config["issuer"],
+        directory_authority=p.check(path, config, (3, 3, 0)),
+        timing={"directory_ms": interval, "read_ms": 2800, "source_lag_ms": 0},
+    )
+
+
+def install(path, config):
+    k.save(k.CONF / "reader-v1.json", config, k.GROUP)
+    credential(path / "ca.pem", "ca.pem")
+    credential(path / "bind", "bind-password")
+
+
+def main():
+    with fixture() as (path, config), topology() as peers:
+        site = k.site()
+        setup(site, path, config)
+        k.provision({"schema": 1, "mode": "enforce", "installation": site})
+        k.initialize()
+        install(path, config)
+        emit = service.evidence_source()
+        with k.daemon("helper", "serve", k.SOCK), service.workers():
+            service.begin(emit, 1)
+            with samples():
+                exercise(path, peers)

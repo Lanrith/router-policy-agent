@@ -286,7 +286,7 @@ def overlay(args):
     }
     for path in sorted((ROOT / "qualification").rglob("*.py")):
         files[str(path.relative_to(ROOT))] = (stat.S_IFREG | 0o644, path.read_bytes())
-    if args.suite == "directory":
+    if args.suite in ("directory", "radius_matrix"):
         from ldap_guest import stage
 
         with tempfile.TemporaryDirectory() as name:

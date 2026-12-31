@@ -448,7 +448,7 @@ def account(policy, accepted):
         time.sleep(1.02)
 
 
-def proof(incarnation):
+def proof(incarnation, lifetime_ms=120_000):
     now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
     Path("/run/lanrith-radius-ports.json").write_text(
         json.dumps(
@@ -456,7 +456,7 @@ def proof(incarnation):
                 "fixed": {
                     "network": "devices",
                     "incarnation": incarnation,
-                    "valid_until_ms": now + 120_000,
+                    "valid_until_ms": now + lifetime_ms,
                 }
             }
         )
@@ -467,7 +467,25 @@ def proof(incarnation):
 def invalid_response(policy):
     # A local dummy provider returns a truncated response to its only
     # transaction. It must never qualify as evidence of a timeout.
-    require(os.listdir("/sys/class/net") == ["lo"], "not isolated")
+    # Loading the dummy driver in a clean guest can also create dummy0.
+    links = json.loads(subprocess.check_output(["ip", "-j", "-d", "link"]))
+    devices = {
+        row["ifname"]: row.get("linkinfo", {}).get("info_kind")
+        for row in links
+        if row["ifname"] != "lo"
+    }
+    expected = {"lan": "dummy", "lan.1": "vlan", "lan.22": "vlan"}
+    require(
+        devices in [expected, expected | {"dummy0": "dummy"}], ("not isolated", devices)
+    )
+    (route,) = json.loads(
+        subprocess.check_output(
+            ["ip", "-j", "route", "get", policy["proxy"]["address"]]
+        )
+    )
+    require(
+        route["dev"] == "lo" and route["type"] == "local", "loopback provider required"
+    )
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
         server.settimeout(6)
         server.bind((policy["proxy"]["address"], 1812))
@@ -569,8 +587,47 @@ def check_selectors(policy):
     )
 
 
+def link(*args):
+    subprocess.run(["ip", "link", *args], check=True)
+
+
+def vlan(number, tag):
+    name = f"lan.{number}"
+    link("add", "link", "lan", "name", name, "type", "vlan", "id", str(tag))
+    link("set", name, "up")
+
+
+def mappings(policy):
+    # Make one configured mapping disappear and return under the wrong tag.
+    # A working network on the same switch must stay available throughout.
+    login(policy, 1, 5, "Accept", 22)
+    login(policy, 1, 6, "Accept")
+    link("set", "lan.22", "down")
+    for port in [5, 6]:
+        login(policy, 1, port, "Reject")
+    login(policy, 4, 6, "Reject")
+    login(policy, 2, 6, "Reject")
+    login(policy, 2, None, "Reject", ssid="Guest")
+    login(policy, 5, 5, "Accept", 1)
+    login(policy, 5, None, "Accept", ssid="Camera")
+    link("del", "lan.22")
+    vlan(22, 23)
+    login(policy, 1, 6, "Reject")
+    login(policy, 1, 5, "Reject")
+    login(policy, 2, None, "Reject", ssid="Guest")
+    link("del", "lan.22")
+    vlan(22, 22)
+    login(policy, 2, None, "Accept", 22, ssid="Guest")
+    login(policy, 4, 6, "Accept")
+    print("T12 unavailable, mismatched and restored live VLANs passed", flush=True)
+
+
 def main():
     policy = prepare()
+    link("add", "lan", "type", "dummy")
+    link("set", "lan", "up")
+    vlan(1, 1)
+    vlan(22, 22)
     proof("port-a")
     with reply_observer(), daemon(PROXY):
         with daemon(UPSTREAM):
@@ -584,6 +641,11 @@ def main():
                 "wrong upstream transaction count",
             )
             account(policy, success)
+            mappings(policy)
+        login(policy, 1, 5, "Reject")
+        login(policy, 1, 6, "Reject")
+        with daemon(UPSTREAM):
+            login(policy, 1, 5, "Accept", 22)
             login(policy, 8, 5, "Accept", 22)
             limited = login(policy, 9, 5, "Accept", 22)
             require("Session-Timeout = 1" in limited, "missing session limit")
@@ -591,6 +653,7 @@ def main():
                 journal()[-1]["event"]["admission"]["session_limit_s"] == 1,
                 "missing session limit receipt",
             )
+            proof("port-a")
             login(policy, 1, 6, "Accept")
             login(policy, 2, 5, "Reject")
             login(policy, 2, 6, "Accept")
@@ -633,6 +696,9 @@ def main():
             journal()[-1]["event"]["admission"]["source"] == "outage_cache",
             "missing outage receipt",
         )
+        # Reconfirm the current fixed placement separately from the cache
+        # deadline. An expired independent observation must never suffice.
+        proof("port-a")
         login(policy, 1, 6, "Accept")
         proof("port-b")
         login(policy, 1, 6, "Reject")
@@ -640,6 +706,12 @@ def main():
         with daemon(UPSTREAM):
             login(policy, 1, 6, "Accept")
             login(policy, 1, 5, "Accept", 22)
+        proof("port-b", lifetime_ms=0)
+        login(policy, 1, 6, "Reject")
+        proof("port-b")
+        login(policy, 1, 6, "Reject")
+        with daemon(UPSTREAM):
+            login(policy, 1, 6, "Accept")
         Path("/run/lanrith-radius-ports.json").unlink()
         login(policy, 1, 6, "Reject")
         proof("port-b")

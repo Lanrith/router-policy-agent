@@ -71,6 +71,18 @@ def connect(peers):
         ask(peer, "ip", "link", "set", tagged, "address", CAMERA if i else MAC, "up")
     for address in ("10.255.254.10", "10.255.254.40"):
         ip("addr", "add", address + "/32", "dev", "lo")
+    # This isolated NAS has a separate veth trunk per peer. Give the
+    # admission module the same parent names as the owner facts sampler.
+    radius_path = Path("/usr/share/lanrith/radius.json")
+    manifest = json.loads(radius_path.read_bytes())
+    for scope in manifest["scopes"].values():
+        for network in config["topology"]["networks"]:
+            link = network["link"]
+            selected = scope["links"].get(link["network"])
+            if selected:
+                require(selected["interface"] == link["interface"], "radius link")
+                selected["parent"] = link["parent"]
+    k.save(radius_path, manifest)
     k.save(SCOPE, config)
     return config
 

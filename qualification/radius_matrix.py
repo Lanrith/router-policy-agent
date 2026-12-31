@@ -4,10 +4,12 @@ import json
 import shutil
 import sys
 import time
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from threading import Event
 
-from qualification import access, service
+from qualification import access, directory, providers, service
 from qualification import kernel as k
 from qualification import radius as r
 from qualification.network import probe, require, run, topology
@@ -84,24 +86,62 @@ def exchange(policy, medium, index, device):
     return actual
 
 
-def directory():
-    entries = [(1, True), (14, False), (15, True)]
-    devices = []
-    for number, active in entries:
-        mac = f"02:ab:cd:ef:00:{number:02d}"
-        devices.append(
-            {"id": f"d-{number:02d}", "key": mac, "mac": mac, "active": active}
-        )
-    group = {
-        "id": "audit",
-        "members": [d["id"] for d in devices],
-        "document": {
-            "policy": service.encode(
-                {"schema_version": 3, "rules": [access.RULE]}
-            ).decode()
-        },
-    }
-    service.submit({"devices": devices, "groups": [group]})
+def enrolled(path):
+    # The same three actual directory identities exist for both powered-off
+    # and enforcing runs. No test process impersonates a directory reader.
+    body = service.encode({"schema_version": 3, "rules": [access.RULE]}).decode()
+    changes = []
+    for index, (number, active) in enumerate(
+        [(1, True), (14, False), (15, True)], start=2
+    ):
+        changes += [
+            f"""dn: uid=device{index},ou=users,{providers.DOMAIN}
+changetype: modify
+replace: telephoneNumber
+telephoneNumber: 02:ab:cd:ef:00:{number:02d}
+-
+replace: description
+description: {str(active).upper()}""",
+            f"""dn: cn=g{index},ou=groups,{providers.DOMAIN}
+changetype: modify
+replace: description
+description: {body}""",
+        ]
+    providers.ldap(path, "ldapmodify", "\n\n".join(changes) + "\n")
+
+
+@contextmanager
+def continuous(peers, lease, enforcing):
+    stop = Event()
+
+    def monitor():
+        count = 0
+        while not stop.is_set():
+            probe(
+                peers,
+                0,
+                4,
+                9000,
+                enforcing,
+                source=42000,
+                address=lease[0],
+                target=access.HOME,
+            )
+            count += 1
+            stop.wait(0.1)
+        return count
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        watching = executor.submit(monitor)
+        try:
+            yield
+        finally:
+            stop.set()
+            observed = watching.result(timeout=3)
+            require(observed > 0, "missing interleaved probes")
+            print(
+                json.dumps({"test": "T12", "continuous_probes": observed}), flush=True
+            )
 
 
 def verify_access(peers, lease, enforcing):
@@ -130,8 +170,9 @@ def exercise(policy, peers, data, lease, enforcing):
             stack.enter_context(k.daemon("reconcile", "reconcile", service.STATUS))
             stack.enter_context(access.sample(data))
             stack.enter_context(k.daemon("collector", "serve"))
-            directory()
+            stack.enter_context(k.daemon("reader", "serve"))
             access.wait(0)
+            initial = service.health()["directory_started_ms"]
             time.sleep(1.04)
         control = access.Session(policy, 5, "upstream")
         control.account(lease)
@@ -141,14 +182,14 @@ def exercise(policy, peers, data, lease, enforcing):
         results = []
         for medium in ("wired", "wifi"):
             for index in range(7):
-                for device in CASES:
-                    if time.monotonic() - verified > 18:
-                        control.account(lease, "Interim-Update")
-                        if enforcing:
-                            directory()
-                            access.wait(1)
-                        verified = time.monotonic()
-                    results.append(exchange(policy, medium, index, device))
+                with continuous(peers, lease, enforcing):
+                    for device in CASES:
+                        if time.monotonic() - verified > 18:
+                            control.account(lease, "Interim-Update")
+                            if enforcing:
+                                access.wait(1)
+                            verified = time.monotonic()
+                        results.append(exchange(policy, medium, index, device))
                 verify_access(peers, lease, enforcing)
                 print(
                     json.dumps(
@@ -162,6 +203,11 @@ def exercise(policy, peers, data, lease, enforcing):
                     ),
                     flush=True,
                 )
+        if enforcing:
+            require(
+                service.health()["directory_started_ms"] > initial,
+                "no real directory renewal",
+            )
         control.account(lease, "Stop")
         if enforcing:
             access.wait(0)
@@ -175,7 +221,7 @@ def main():
         "/work/installed/usr/lib/lanrith", "/usr/lib/lanrith", dirs_exist_ok=True
     )
     sys.path.insert(0, "/usr/lib/lanrith")
-    with topology() as peers, r.reply_observer():
+    with directory.fixture() as (path, config), topology() as peers, r.reply_observer():
         data = access.connect(peers)
         data["topology"]["ports"] = [
             {
@@ -185,7 +231,9 @@ def main():
             }
             for name, scope in policy["scopes"].items()
         ]
+        enrolled(path)
         site = k.site()
+        directory.setup(site, path, config, interval=10_000)
         site["topology"] = data["topology"]
         k.provision(
             {"schema": 1, "mode": "enforce", "installation": site},
@@ -193,6 +241,7 @@ def main():
             k.BASE,
             ["lan.1", "lan.22"],
         )
+        directory.install(path, config)
         with access.ordinary():
             home = access.acquire(peers[1], True)
             lease = access.acquire(peers[0])
