@@ -421,7 +421,8 @@ def main():
             publish(11, [])
             probe(peers, 0, 6, 9000, False)
 
-            from qualification import continuity
+            from qualification import continuity, expiry
 
             continuity.changes(peers, 64, first=12)
+            expiry.exercise(peers, first=77, withdrawal_ms=2_000)
     print("kernel checks passed", flush=True)

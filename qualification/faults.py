@@ -9,6 +9,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 
+from qualification import expiry
 from qualification import kernel as k
 from qualification.network import probe, require, run, topology
 from qualification.service import evidence_source
@@ -71,6 +72,16 @@ def rejected(stream, outcome="unverified"):
 def main():
     with topology() as peers:
         config = {"schema": 1, "mode": "enforce", "installation": k.site()}
+        withdrawal_ms = 1_800
+        config["installation"].update(
+            nas_interval_ms=50_000,
+            timing={
+                "directory_ms": 22_000,
+                "accounting_ms": 50_000,
+                "lifetime_ms": 75_000,
+                "withdrawal_ms": withdrawal_ms,
+            },
+        )
         k.provision(config)
         k.initialize()
         emit = evidence_source()
@@ -97,7 +108,9 @@ def main():
                 stale = queue(previous)
                 start = time.monotonic()
                 emit("stop", {"admission_id": "synthetic", "session_id": "obsolete"})
-                time.sleep(max(0, start + 2.01 - time.monotonic()))
+                time.sleep(
+                    max(0, start + (withdrawal_ms + 10) / 1000 - time.monotonic())
+                )
                 accepted(peers, False)
                 empty()
             rejected(stale)
@@ -141,6 +154,7 @@ def main():
             accepted(peers, False)
             k.publish(7, [k.grant()])
             accepted(peers, True)
+            expiry.exercise(peers, first=8, withdrawal_ms=withdrawal_ms)
             # Obstruct persistence of the final receipt. The command must
             # fail visibly while still trying the independent kernel path.
             blocked = k.STORE / "withdrawn"

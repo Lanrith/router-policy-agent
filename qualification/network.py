@@ -7,8 +7,25 @@ import socket
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
+
+
+class Deliveries:
+    """Bound synthetic receipt history and keep each control lookup constant time."""
+
+    def __init__(self):
+        self.recent = OrderedDict()
+
+    def append(self, receipt):
+        port, token = receipt
+        self.recent.setdefault(token, []).append(port)
+        if len(self.recent) > 4096:
+            self.recent.popitem(last=False)
+
+    def lookup(self, token):
+        return self.recent.get(token, [])
 
 
 def require(ok, detail):
@@ -59,7 +76,7 @@ class Peer:
         self.datagrams = {}
         self.clients = {}
         self.accepted = {}
-        self.history = []
+        self.history = Deliveries()
         self.count = 0
         self.selector = selectors.DefaultSelector()
         self.selector.register(sys.stdin, selectors.EVENT_READ, self.request)
@@ -183,7 +200,7 @@ class Peer:
         elif name == "probe":
             result = self.probe(*args)
         elif name == "delivery":
-            result = [p for p, t in self.history if t == args[0]]
+            result = self.history.lookup(args[0])
         elif name == "ping":
             result = (
                 subprocess.run(
