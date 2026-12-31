@@ -2,6 +2,7 @@
 pub mod install;
 pub(crate) mod objects;
 pub mod observation;
+pub mod occupancy;
 pub mod plane;
 pub mod seal;
 mod wire;

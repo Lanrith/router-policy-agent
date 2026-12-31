@@ -7,7 +7,7 @@ use linux::{
     clock,
     control::{self, Arm, Serial},
     files, ipc,
-    nft::{install::Backend, plane::Routes, seal::Seal},
+    nft::{install::Backend, occupancy, plane::Routes, seal::Seal},
     writer::{Error, Outcome, Publish, Readback, Request},
 };
 use policy::timing::{Clock, Profile};
@@ -57,6 +57,9 @@ impl Proof {
         }
         if control::require_arm(&self.revision)? != self.arm {
             return Err(Error::Disabled);
+        }
+        if !request.grants.is_empty() {
+            occupancy::ensure_reserve()?;
         }
         let current: Routes =
             read(Path::new(ROUTES), MAX_CONFIG, Some(0), true).map_err(|_| Error::Contract)?;

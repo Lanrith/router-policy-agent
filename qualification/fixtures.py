@@ -168,7 +168,16 @@ if __name__ == "__main__":
     (args.output / "site/review.json").write_text(
         json.dumps(preview(json.loads(config.read_bytes())))
     )
-    (args.output / "extension.nft").write_text(extension(["lan0", "lan1"]))
+    program = extension(["lan0", "lan1"])
+    (args.output / "extension.nft").write_text(program)
+    # Reach the real capacity branch without filling the guest's global
+    # connection table or changing a kernel limit. Keep the rest identical.
+    limit = "ct count over 8192 return"
+    if program.count(limit) != 1:
+        raise ValueError("Missing shared fallback capacity limit")
+    (args.output / "small-limit.nft").write_text(
+        program.replace(limit, "ct count over 3 return")
+    )
 
     (args.output / "access.nft").write_text(extension(["lan.1", "lan.22"]))
     (args.output / "nat.nft").write_text(extension(["lan0", "lan1", "lan2"]))

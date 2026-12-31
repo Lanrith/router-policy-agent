@@ -69,6 +69,13 @@ thresholds for `queue_depth` and `transient_entries` below the ceilings.
 Reserve ordinary connection state even at peak occupancy. The sampling
 interval must divide 86,400 seconds and be at most 60 seconds.
 
+The first owner profile caps dynamic admissions at 8,192 concurrent
+connections. Keep `dynamic_flows` at or below that value and at or below
+`total_conntrack`. Provide at least 8,192 ordinary slots in addition to
+the larger of the declared tracking ceiling and the owner admission cap.
+A smaller experimental workload cannot waive this platform requirement.
+A model with higher demand requires a correspondingly larger reserve.
+
 Each stage has `start_ns`, `finish_ns`, `profile_sha256`, `violations` and
 `evidence`. Use a common experiment timeline for these boundaries and the
 run windows. Provide a distinct file record for each of the following.

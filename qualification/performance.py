@@ -11,6 +11,8 @@ SECOND = 1_000_000_000
 MS = 1_000_000
 TRIAL_SECONDS = 30 * 60
 SOAK_SECONDS = 24 * 60 * 60
+DYNAMIC_CEILING = 8192
+MINIMUM_RESERVE = 8192
 PACKET = struct.Struct("!QQQI")  # sequence, ingress ns, delivery ns, payload bytes
 RESOURCES = {
     "rss_bytes",
@@ -177,10 +179,16 @@ def profile_limits(profile):
     keys(limits, RESOURCES)
     for limit in limits.values():
         number(limit, 1)
+    capacity = number(profile["conntrack_capacity"], 1)
+    reserve = number(profile["ordinary_reserve"], 1)
     require(
-        number(profile["conntrack_capacity"], 1) - limits["total_conntrack"]
-        >= number(profile["ordinary_reserve"], 1),
+        reserve >= MINIMUM_RESERVE
+        and capacity - max(limits["total_conntrack"], DYNAMIC_CEILING) >= reserve,
         "ordinary_reserve",
+    )
+    require(
+        limits["dynamic_flows"] <= min(limits["total_conntrack"], DYNAMIC_CEILING),
+        "dynamic_ceiling",
     )
     recovered = profile["recovered"]
     keys(recovered, {"queue_depth", "transient_entries"})

@@ -44,10 +44,11 @@ def fixture(root):
         "withdrawal_ns": 2 * p.SECOND,
         "recovery_seconds": 120,
         "ceilings": dict.fromkeys(p.RESOURCES, 10000),
-        "ordinary_reserve": 1000,
-        "conntrack_capacity": 11000,
+        "ordinary_reserve": p.MINIMUM_RESERVE,
+        "conntrack_capacity": 10000 + p.MINIMUM_RESERVE,
         "recovered": {"queue_depth": 5, "transient_entries": 5},
     }
+    profile["ceilings"]["dynamic_flows"] = p.DYNAMIC_CEILING
     fingerprint = digest(canonical(profile))
     counts = dict.fromkeys(p.VIOLATIONS, 0)
 
@@ -196,6 +197,36 @@ class Acceptance(unittest.TestCase):
             p.compare(half, dict(half, payload_bits=98 * 10**16 - 1))
         with self.assertRaisesRegex(p.Blocked, "latency"):
             p.compare(half, dict(half, p99_ns=56 + p.MS))
+
+    def test_profile_preserves_ordinary_connection_capacity(self):
+        profile = self.data["profile"]
+        self.assertEqual(p.profile_limits(profile), 60)
+        for change, reason in [
+            ({"ordinary_reserve": p.MINIMUM_RESERVE - 1}, "ordinary_reserve"),
+            (
+                {"conntrack_capacity": profile["conntrack_capacity"] - 1},
+                "ordinary_reserve",
+            ),
+            (
+                {
+                    "ceilings": dict(
+                        profile["ceilings"], dynamic_flows=p.DYNAMIC_CEILING + 1
+                    )
+                },
+                "dynamic_ceiling",
+            ),
+            (
+                {
+                    "conntrack_capacity": p.DYNAMIC_CEILING + p.MINIMUM_RESERVE - 1,
+                    "ceilings": dict(
+                        profile["ceilings"], dynamic_flows=1, total_conntrack=1
+                    ),
+                },
+                "ordinary_reserve",
+            ),
+        ]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(p.Blocked, reason):
+                p.profile_limits(dict(profile, **change))
 
     def test_wrong_mode_capture_loss_fingerprint_approvals_and_overlap(self):
         runs = self.data["runs"]

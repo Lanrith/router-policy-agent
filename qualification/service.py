@@ -372,6 +372,15 @@ def verify_ledger(peers, retired):
         view = json.loads(run(k.PREFIX + "status", "health"))
         if view["orphaned_flows"] != "unknown":
             require(view["canaries"]["state"] == "pass", "independent control")
+            tracking = view["connection_tracking"]
+            require(
+                tracking["supported"]
+                and tracking["total"] > 0
+                and tracking["total"] + tracking["free"] == tracking["capacity"]
+                and tracking["dynamic_ceiling"] + tracking["ordinary_reserve"]
+                <= tracking["capacity"],
+                "unverified connection capacity",
+            )
             require(
                 view["flow_ledger"]["records"] == 2
                 and view["orphaned_flows"] == (2 if retired else 0),

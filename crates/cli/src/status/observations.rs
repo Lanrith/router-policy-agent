@@ -1,7 +1,10 @@
 //! Local read-only measurements. No third-party status input is used to
 //! issue, extend or revoke a grant.
 use crate::helper;
-use linux::{clock, files, nft::observation};
+use linux::{
+    clock, files,
+    nft::{observation, occupancy},
+};
 use policy::{strict, timing::Clock};
 use reconcile::config::{Config, Mode};
 use serde::Deserialize;
@@ -64,6 +67,10 @@ pub(super) fn enrich(config: &Config, view: &mut Value) {
     if let Some(canaries) = controls(&site.owner_revision) {
         view["canaries"] = canaries;
     }
+    view["connection_tracking"] = match occupancy::sample() {
+        Ok(usage) => json!(usage),
+        Err(_) => json!("unknown"),
+    };
     if config.mode != Mode::Enforce {
         return;
     }

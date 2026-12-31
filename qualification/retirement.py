@@ -89,7 +89,9 @@ def grants(episode):
 def main():
     with topology() as peers:
         k.provision(
-            {"schema": 1, "mode": "enforce", "installation": k.site()}, base=BASE
+            {"schema": 1, "mode": "enforce", "installation": k.site()},
+            extension="/work/small-limit.nft",
+            base=BASE,
         )
         k.initialize()
         foreign = controls(peers)
@@ -105,7 +107,8 @@ def main():
             probe(peers, 0, 4, 9011, False, 0.12, 47120)
             probe(peers, 0, 4, 9000, False, 0.12, 47121)
             controls(peers, foreign)
-            k.publish(3, grants("e"))
+            v6 = k.grant(0, 6, service={"udp": [{"from": 9000, "to": 9000}]})
+            k.publish(3, [*grants("e"), v6])
             probe(peers, 0, 4, 9011, False, 0.12, 47120)
             probe(peers, 0, 4, 9011, True, 0.25, 47122)
             probe(peers, 0, 4, 9000, True, 0.25, 47121)
@@ -113,7 +116,16 @@ def main():
                 entries()[47121][2] != dynamic[47121][2],
                 "UDP inherited retired authority",
             )
+            # The two earlier connections and a new TCP flow now fill
+            # the shared cap. New dynamic attempts in both families must
+            # fail while previous exchanges and new owner traffic survive.
+            probe(peers, 0, 6, 9000, False, 0.12, 47123)
+            probe(peers, 0, 4, 9000, False, 0.12, 47124)
+            probe(peers, 0, 4, 9011, True, 0.25, 47122)
+            probe(peers, 0, 4, 9000, True, 0.25, 47121)
+            probe(peers, 0, 6, 9010, True, 0.25, 47125)
             controls(peers, foreign)
+            print("T11 shared connection limit and ordinary reserve passed", flush=True)
         run(k.PREFIX + "recover", "verify")
         probe(peers, 0, 4, 9011, False, 0.12, 47122)
         controls(peers, foreign)
