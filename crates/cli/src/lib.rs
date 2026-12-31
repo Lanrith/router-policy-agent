@@ -59,6 +59,10 @@ pub enum Failure {
     Refused,
     #[error("configuration_mismatch")]
     Mismatch,
+    #[error("writer_pending")]
+    Pending,
+    #[error("stale_revision")]
+    Stale,
     #[error("invalid_request")]
     Request,
 }

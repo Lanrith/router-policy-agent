@@ -308,7 +308,9 @@ router-policy-status explain "$ONE_CASE"
   invalidation. A healthy result with zero contributions is possible.
   A waiting or degraded worker can coexist with ordinary network access.
   A slow publication or withdrawal explicitly reports pending and
-  unverified. Retry detailed queries that report writer_pending. Investigate
+  unverified. The CLI retries a pending detail request within the same
+  750 ms budget and preserves the cursor. Retry the command if it still
+  reports writer_pending. Investigate
   unresolved outcomes immediately. Measure packet delivery separately.
 * Compare desired, submitted, acknowledged and inspected revisions.
   Inspect the remaining lease independently of evidence expiry. Check

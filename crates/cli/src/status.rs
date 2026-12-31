@@ -314,6 +314,35 @@ fn resources() -> Value {
     metrics
 }
 
+// A detail query can coincide with an ordinary bank switch. Keep the
+// original cursor and budget. In particular, never restart a paged query
+// on another revision or substitute the previous generation's details.
+async fn fetch(query: &Query) -> Result<Value> {
+    let uid = files::account(RECONCILER)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+    let mut delay = Duration::from_millis(5);
+    loop {
+        let response: Value = ipc::request(
+            ipc::STATUS,
+            uid,
+            query,
+            MAX_CONFIG,
+            LIMIT,
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+        )
+        .await?;
+        if response["error"] != "writer_pending"
+            || response["retry"] != true
+            || delay > Duration::from_millis(160)
+            || tokio::time::Instant::now() + delay >= deadline
+        {
+            return Ok(response);
+        }
+        tokio::time::sleep(delay).await;
+        delay *= 2;
+    }
+}
+
 pub async fn start(options: Options) -> Result<()> {
     let config = config()?;
     let query = match options.command.unwrap_or(Command::Health) {
@@ -338,24 +367,17 @@ pub async fn start(options: Options) -> Result<()> {
             "installation":"unverified","packet_observation":"unknown"}),
         );
     }
-    let mut response: Value = ipc::request(
-        ipc::STATUS,
-        files::account(RECONCILER)?,
-        &query,
-        MAX_CONFIG,
-        LIMIT,
-        Duration::from_millis(750),
-    )
-    .await?;
+    let mut response = fetch(&query).await?;
     let success = response.get("error").is_none();
     if success && matches!(query, Query::Health {}) && identity("root").is_ok() {
         observations::enrich(&config, &mut response);
     }
     output(&response)?;
-    if success {
-        Ok(())
-    } else {
-        Err(Failure::Request)
+    match response.get("error").and_then(Value::as_str) {
+        None if success => Ok(()),
+        Some("writer_pending") => Err(Failure::Pending),
+        Some("stale_revision" | "superseded") => Err(Failure::Stale),
+        _ => Err(Failure::Request),
     }
 }
 

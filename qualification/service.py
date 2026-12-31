@@ -6,6 +6,7 @@ import os
 import pwd
 import socket
 import struct
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -395,6 +396,16 @@ def paused_writer(writer):
         busy = k.request(STATUS, {"query": "grants"}, 0)
         require(busy == {"error": "writer_pending", "retry": True}, "stale details")
         require(time.monotonic() - start < 1.8, "diagnostics stalled")
+        details = subprocess.Popen(
+            [k.PREFIX + "status", "grants"], stdout=subprocess.PIPE
+        )
+        time.sleep(0.075)
+    with details:
+        data, _ = details.communicate(timeout=2)
+        require(
+            details.returncode == 0 and json.loads(data)["entries"] == [],
+            "pending detail retry",
+        )
     wait_for(lambda h: h["reason"] == "verified")
     print("T10 pending writer reported promptly without a false receipt", flush=True)
 
