@@ -1,6 +1,7 @@
 """Local T03 provider fixtures. All base DNs, passwords and CAs are disposable."""
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -8,6 +9,7 @@ import socket
 import subprocess
 import time
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -286,13 +288,18 @@ access to * by dn.exact="{USER}" read by * none
             service.wait(timeout=10)
 
 
-def openldap_suite(path):
+def openldap_suite(path, reader):
+    with reader.open("rb") as program:
+        digest = hashlib.file_digest(program, "sha256").hexdigest()
+    print(json.dumps({"test": "T03", "reader_sha256": digest}), flush=True)
+    inspect = partial(check, reader=reader)
+
     with openldap(path) as config:
         for transport, port in [("ldaps", 1636), ("start_tls", 1389)]:
             cfg = {**config, "transport": transport, "endpoint": f"127.0.0.1:{port}"}
-            baseline = check(path, cfg, (3, 3, 0), details=True)
+            baseline = inspect(path, cfg, (3, 3, 0), details=True)
             for page in (1, 2, 3):
-                page_data = check(
+                page_data = inspect(
                     path, {**cfg, "page_size": page}, (3, 3, 0), details=True
                 )
                 verify(
@@ -303,9 +310,9 @@ def openldap_suite(path):
                     page_data["authority"] != baseline["authority"],
                     "Paging profile is missing from the installation fingerprint",
                 )
-            check(path, {**cfg, "server_name": "wrong.example.test"}, None)
-            check(path, cfg, None, "server.pem")
-            check(
+            inspect(path, {**cfg, "server_name": "wrong.example.test"}, None)
+            inspect(path, cfg, None, "server.pem")
+            inspect(
                 path,
                 {
                     **cfg,
@@ -315,29 +322,29 @@ def openldap_suite(path):
                 None,
             )
         new = secret(path / "bind")
-        check(path, config, None)
+        inspect(path, config, None)
         ldap(
             path,
             "ldapmodify",
             f"dn: {USER}\nchangetype: modify\nreplace: userPassword\nuserPassword: {new}\n",
         )
-        check(path, config, (3, 3, 0))
+        inspect(path, config, (3, 3, 0))
         ldap(
             path,
             "ldapmodify",
             f"dn: cn=g2,ou=groups,{DOMAIN}\nchangetype: modify\nadd: description\ndescription: malformed\n",
         )
-        check(path, config, (3, 3, 1))
+        inspect(path, config, (3, 3, 1))
         ldap(path, "ldapmodify", f"dn: cn=g2,ou=groups,{DOMAIN}\nchangetype: delete\n")
-        check(path, config, (3, 2, 0))
+        inspect(path, config, (3, 2, 0))
         for group in (3, 4):
             ldap(
                 path,
                 "ldapmodify",
                 f"dn: cn=g{group},ou=groups,{DOMAIN}\nchangetype: delete\n",
             )
-        check(path, config, (3, 0, 0))
-        check(
+        inspect(path, config, (3, 0, 0))
+        inspect(
             path,
             {
                 **config,
@@ -353,6 +360,12 @@ def openldap_suite(path):
         )
         print(
             "T03 OpenLDAP transport, paging, rotation, deletion and missing-scope checks passed"
+        )
+        print(
+            json.dumps(
+                {"provider": "openldap", "result": "pass", "production_approved": False}
+            ),
+            flush=True,
         )
 
 
@@ -380,7 +393,7 @@ def main():
     )
     with TemporaryDirectory(prefix="policy-directory-") as tmp:
         if args.suite == "openldap":
-            openldap_suite(Path(tmp))
+            openldap_suite(Path(tmp), args.binaries / "router-policy-reader")
         else:
             from samba_lab import run_samba
 

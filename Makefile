@@ -6,7 +6,7 @@ AUTHENTIK_CACHE ?= $(WORK)/authentik
 SUITES ?= owner kernel differential retirement protocols service installed rollback directory radius radius_matrix access translation tunnel owner_tunnel faults
 RPA_CASES ?= 65536
 
-.PHONY: build fmt check test lint security fuzz kernel integration capacity providers samba authentik-prepare authentik catalogue review-lab fixtures vm qualify package help
+.PHONY: build fmt check test lint security fuzz kernel integration capacity providers samba authentik-prepare authentik catalogue review-lab fixtures vm qualify qualify-providers package help
 ## build: Build the seven Rust commands for Linux
 build:
 	$(CARGO) build --locked --workspace --release
@@ -100,6 +100,13 @@ qualify:
 	@test -n "$(BASE)" && test -n "$(BASE_SHA256)" && test -n "$(PACKAGES)"
 	python3 "$(LANRITH)/scripts/qualify/policy_agent.py" --agent . --base "$(BASE)" \
 		--base-sha256 "$(BASE_SHA256)" --packages "$(PACKAGES)" --output "$(WORK)/evidence"
+
+## qualify-providers: Exercise the verified reader and package set in three local LDAP fixtures
+qualify-providers:
+	@test -n "$(BASE)" && test -n "$(BASE_SHA256)" && test -n "$(PACKAGES)"
+	python3 "$(LANRITH)/scripts/qualify/policy_agent.py" --agent . --base "$(BASE)" \
+		--base-sha256 "$(BASE_SHA256)" --packages "$(PACKAGES)" --output "$(WORK)/providers" \
+		--provider openldap --provider samba_ad --provider authentik --authentik-cache "$(AUTHENTIK_CACHE)"
 
 ## package: Stage audited Debian components in a new directory
 package: check security
