@@ -85,6 +85,55 @@ def radius(lanrith, output, *, expanded=False):
     )
 
 
+def reuse_site(value):
+    """Two exact IPv6 clients share a translated IPv4 service."""
+    value["translation"].pop("nat46")
+    home = "fd42:1234:5678:10::"
+    rules = []
+    for suffix in ("2", "3"):
+        client = {"network": "home", "addresses": home + suffix}
+        rules.append(
+            {
+                "action": "allow",
+                "from": client,
+                "to": "devices",
+                "protocol": "udp",
+                "ports": [9001],
+            }
+        )
+    rules.append(
+        {
+            "action": "allow",
+            "from": {"network": "home", "addresses": home + "3"},
+            "to": {"network": "devices", "addresses": "192.168.22.2"},
+            "protocol": "tcp",
+            "ports": [443],
+        }
+    )
+    value["access"]["rules"] = rules
+    return value
+
+
+def tunnel_site(translated, target):
+    from lanrith.compiler import render
+    from lanrith.compiler.translation import translation
+
+    translated_files = render.render(translated)
+    target.mkdir(parents=True, exist_ok=True)
+    for name, source in {
+        "disabled.nft": "etc/nftables.conf",
+        "owner.nft": "usr/lib/lanrith-build/additive-shadow.nft",
+        "extension.nft": "usr/share/lanrith/policy-v3.nft",
+        "config.json": "etc/router-policy-agent/agent-v1.json",
+        "evidence.json": "usr/share/lanrith/policy-evidence-v1.json",
+    }.items():
+        (target / name).write_text(translated_files[source])
+    manifests = translation.manifests(render.normalize(translated))
+    for component in manifests:
+        assert component["text"] == translated_files[component["config"].lstrip("/")]
+    (target / "translators.json").write_text(json.dumps(manifests))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lanrith", type=Path, required=True)
@@ -97,24 +146,10 @@ if __name__ == "__main__":
     from lanrith.compiler import render
     from lanrith.compiler.firewall.additive import extension
     from lanrith.compiler.policy import additive_units
-    from lanrith.compiler.translation import translation
     from tests.support.policy.additive import preview, site, translated_site
 
-    translated = translated_site()
-    translated_files = render.render(translated)
-    target = args.output / "owner-tunnel"
-    target.mkdir(parents=True, exist_ok=True)
-    for name, source in {
-        "owner.nft": "usr/lib/lanrith-build/additive-shadow.nft",
-        "extension.nft": "usr/share/lanrith/policy-v3.nft",
-        "config.json": "etc/router-policy-agent/agent-v1.json",
-        "evidence.json": "usr/share/lanrith/policy-evidence-v1.json",
-    }.items():
-        (target / name).write_text(translated_files[source])
-    manifests = translation.manifests(render.normalize(translated))
-    for component in manifests:
-        assert component["text"] == translated_files[component["config"].lstrip("/")]
-    (target / "translators.json").write_text(json.dumps(manifests))
+    tunnel_site(translated_site(), args.output / "owner-tunnel")
+    tunnel_site(reuse_site(translated_site()), args.output / "reuse")
 
     normal = render.normalize(site())
     installed = additive_units.render(

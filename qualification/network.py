@@ -75,7 +75,7 @@ class Peer:
         self.index = index
         self.datagrams = {}
         self.clients = {}
-        self.accepted = {}
+        self.accepted = OrderedDict()
         self.history = Deliveries()
         self.count = 0
         self.selector = selectors.DefaultSelector()
@@ -134,13 +134,40 @@ class Peer:
         try:
             data = sock.recv(1024)
             if data:
-                self.history.append((sock.getsockname()[1], data.decode()))
+                token = data.decode()
+                self.history.append((sock.getsockname()[1], token))
+                self.accepted[token] = sock
+                if len(self.accepted) > 4096:
+                    self.accepted.popitem(last=False)
                 sock.sendall(data)
                 return
         except OSError:
             pass
         self.selector.unregister(sock)
         sock.close()
+
+    def push(self, reference, token):
+        """Send independent application data on an already accepted stream."""
+        # The router may apply source NAT on the translated leg. Identify
+        # the accepted socket by the first request actually delivered to it.
+        stream = self.accepted.get(reference)
+        if stream is None:
+            return False
+        try:
+            stream.sendall(token.encode())
+            return True
+        except OSError:
+            return False
+
+    def receive(self, version, port, source, target, address, token):
+        """Return whether the original client received this independent reply."""
+        stream = self.clients[(version, port, source, target, address)]
+        try:
+            data = stream.recv(1024)
+        except TimeoutError:
+            return False
+        require(data == token.encode(), "unexpected application bytes")
+        return True
 
     def probe(self, version, port, timeout=0.18, source=0, target=None, address=None):
         """Send a positive control concurrently. Observe replies on both sockets."""
@@ -199,6 +226,10 @@ class Peer:
             result = self.listen(*args)
         elif name == "probe":
             result = self.probe(*args)
+        elif name == "push":
+            result = self.push(*args)
+        elif name == "receive":
+            result = self.receive(*args)
         elif name == "delivery":
             result = self.history.lookup(args[0])
         elif name == "ping":

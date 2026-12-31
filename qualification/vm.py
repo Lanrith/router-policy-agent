@@ -37,6 +37,7 @@ SUITES = (
     "translation",
     "tunnel",
     "owner_tunnel",
+    "session_reuse",
     "faults",
 )
 TOOLS = {
@@ -424,7 +425,11 @@ def execute(args):
     # The combined NAS suite runs two FreeRADIUS servers, Kea, DNS,
     # chronyd, four observers and both clients on a single emulated CPU.
     # Keep the external NAS budget and the agent's W and L unchanged.
-    shift = 1 if args.suite in ("access", "directory", "radius_matrix") else 2
+    shift = (
+        1
+        if args.suite in ("access", "directory", "radius_matrix", "session_reuse")
+        else 2
+    )
     inputs["clock"] = (
         f"TCG instruction counting, {1 << shift} ns per instruction. Functional tests only."
     )

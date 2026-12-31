@@ -3,7 +3,7 @@ LANRITH ?= ../lanrith-rust
 VERSION ?= $(shell cat VERSION)
 WORK ?= target/qualification
 AUTHENTIK_CACHE ?= $(WORK)/authentik
-SUITES ?= owner kernel differential retirement protocols service installed rollback directory radius radius_matrix access translation tunnel owner_tunnel faults
+SUITES ?= owner kernel differential retirement protocols service installed rollback directory radius radius_matrix access translation tunnel owner_tunnel session_reuse faults
 RPA_CASES ?= 65536
 
 .PHONY: build fmt check test lint security fuzz kernel integration capacity providers samba authentik-prepare authentik catalogue review-lab fixtures vm qualify qualify-providers package help

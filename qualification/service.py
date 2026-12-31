@@ -145,11 +145,12 @@ def evidence_source():
 
     # The real journal files are owned by freerad, even when the test
     # generator starts as the lab's root PID.
-    def emit(kind, payload):
+    def emit(kind, payload=None):
         try:
             os.setegid(journal.ROOT.stat().st_gid)
             os.seteuid(pwd.getpwnam("freerad").pw_uid)
-            return journal.append("wired-switch", {kind: payload}, k.now()["utc_ms"])
+            event = kind if payload is None else {kind: payload}
+            return journal.append("wired-switch", event, k.now()["utc_ms"])
         finally:
             os.seteuid(0)
             os.setegid(0)

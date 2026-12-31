@@ -17,7 +17,7 @@ CASES = {
     "T01": "baseline h_x_m_spare first_match live_membership ordered_catchall static_takeover syn_only return_veto guards_logs",
     "T02": "host cidr network internet endpoint_union overlap_orders expiry_boundaries ranges invalid_documents fuzz",
     "T03": "authentik microsoft_ad samba_ad tls_rotation unpaged paging ranges direct_membership rename deletion inconsistent_read stale_replica",
-    "T04": "journal_authority rotation replay restart session_reuse nas_epoch skew_then_valid placement dhcp_dispute ipv6_privacy conflict",
+    "T04": "journal_authority rotation replay restart session_reuse nat64_session_reuse nas_epoch skew_then_valid placement dhcp_dispute ipv6_privacy conflict",
     "T05": "profiles simulated_deadlines busy_kernel withdrawal_races accounting_tick suspend clock_loss renewal",
     "T06": "tcp udp icmp4 icmp6 sctp portless fragments extension_headers wrong_interface",
     "T07": "wan_inbound wan_outbound wan_offline stale_wan prefix_change hairpin nat64 nat46 translation_chain static_veto both_legs pool_return reused_echo",

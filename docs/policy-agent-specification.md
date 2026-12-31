@@ -1254,6 +1254,20 @@ both before and after a NAS restart. Only a distinct verified incarnation
 may qualify. A delayed event for the old session cannot renew or retire
 the new one.
 
+Repeat the same-NAS reuse case with M reaching the camera's IPv4 address
+through NAT64. Give M an independent static allow on TCP/443. Let H reach
+the same service through NAT64 only by the camera's grant. Keep both
+transfers active and attempt fresh connections while the NAS reports a
+Stop followed by a Start with the same session ID, MAC and IP. Keep the
+data path up so the accounting conflict is the only change.
+
+Compare M's existing transfer and new connections with the disabled
+baseline on both translation legs, including replies. Neither may be
+interrupted by the conflict. H must lose access in both directions by the
+section 5 withdrawal deadline. Replayed or ambiguous records must not
+restore it. After a distinct session and current address ownership are
+verified, H can open a new connection without reviving the old flow.
+
 Inject wrong client credentials, a forged Stop, journal rotation, a gap,
 changed data at the same cursor, disconnect and reconnect. Ignore forged
 claims. Invalidate the affected scope on proven discontinuity until resync.

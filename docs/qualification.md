@@ -86,6 +86,19 @@ the mandatory guest list. The report explicitly leaves production and
 release authentication unapproved. The test clock uses TCG instruction
 counting. Only use this environment for functional evidence.
 
+The `session_reuse` guest covers T04 with two IPv6 clients and a single
+IPv4 camera behind NAT64. M has a static allow and H needs the camera's
+grant. The guest retains M's original connection across the disabled
+baseline, enforcement, the accounting conflict and recovery. It also
+opens new connections, sends independent server data, and counts each
+request and reply on both legs. Only the accounting changes at the
+initial Stop and matching Start. The guest measures elapsed time from
+before Stop until the first completed group of blocked H probes and
+continues beyond W. Replays and a NAS restart must leave H blocked.
+Another admission can reuse the NAS session ID once its exact address
+ownership is verified. The new connection must survive late records
+for its predecessor while the retired connection stays inert.
+
 To repeat a targeted development case from a source build, use a new
 directory and run `make vm SUITES="service installed rollback" WORK="$NEW_WORK"`
 with the same exported platform and base inputs. For an exact package
@@ -175,7 +188,7 @@ Follow the entire linked procedure on the signed candidate as well.
 | [T01](policy-agent-specification.md#t01-differential-forwarding) | `differential`, `oracle`, `kernel` and both routed provider experiments compare H, X, M, the spare, overlapping decisions, service misses, static takeover and withdrawal. | Repeat the disabled reference for each owner revision and topology. Capture every hop and a continuously permitted connection. |
 | [T02](policy-agent-specification.md#t02-compiler-and-packet-properties) | Rust strict parsing, selector and endpoint union tests, interval property and fuzzing. `differential` checks final delivery. | Exercise the full generated range and direction matrix against the actual compiler and NICs. |
 | [T03](policy-agent-specification.md#t03-directory-integration) | `directory` runs the reader with OpenLDAP. The three local provider fixtures cover encrypted transports and changes. Rust tests cover paging, attribute ranges and normalized identity. | Run the authorized Microsoft, Authentik and Samba services separately with actual scope ACLs, replication, paging and deletion. |
-| [T04](policy-agent-specification.md#t04-accounting-and-binding) | Replay, occupancy, retirement, journal and ownership tests. `service`, `installed` and `access` observe credentials, Kea and session reuse. | Verify each actual NAS attachment and authenticated address. Include contention, roaming, privacy rotation, gaps and restart. |
+| [T04](policy-agent-specification.md#t04-accounting-and-binding) | Replay, occupancy, retirement, journal and ownership tests. `service`, `installed` and `access` observe credentials, Kea and session reuse. `session_reuse` keeps a static TCP transfer and new connections active through NAT64 during an accounting conflict. | Verify each actual NAS attachment and authenticated address. Include contention, roaming, privacy rotation, gaps, restart and the same NAT64 session-ID conflict. |
 | [T05](policy-agent-specification.md#t05-time-concurrency-and-expiry) | Simulated clocks, commit fences, `faults`, `service` and routed edits bound eligibility, freezes, inspection and withdrawal. The kernel suite sends simultaneous UDP control and dynamic traffic across 64 consecutive bank switches. The kernel and fault suites measure busy TCP and UDP expiry under 2 s and 1.8 s guards. The final guard and a sibling permission remain live through the cutoff. | Instrument both directions at the final hop under the approved default and non-default loads. Include clock failure, suspend and resume. |
 | [T06](policy-agent-specification.md#t06-protocol-behavior) | `protocols`, `transports` and `kernel` exercise TCP, UDP, ICMP, SCTP, portless packets, fragments, extension headers and idle retirement. | Repeat with each physical offload setting and include path MTU feedback before and after retirement. |
 | [T07](policy-agent-specification.md#t07-real-translation-and-routing) | `translation`, `tunnel`, `owner_tunnel` cover NAT, changing prefixes, IPv6 ingress and actual TAYGA NAT64, NAT46 and chains. | Capture all legs of every configured path, aliases and protected endpoints. Verify real services and refusal points. Unknown mappings cannot count as supported. |
