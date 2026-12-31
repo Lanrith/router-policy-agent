@@ -36,7 +36,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def directory(enabled=True, count=1):
+def directory(enabled=True, count=1, *, revision=None, accept=True):
     records = {
         "devices": [{"id": "device-1", "key": mac(0), "mac": mac(0), "active": True}],
         "groups": [
@@ -52,10 +52,10 @@ def directory(enabled=True, count=1):
         if enabled
         else [],
     }
-    submit(records)
+    submit(records, revision=revision, accept=accept)
 
 
-def submit(records):
+def submit(records, *, revision=None, accept=True):
     started = k.now()
     snapshot = {
         "schema": 1,
@@ -65,6 +65,8 @@ def submit(records):
         "records": records,
     }
     watermark = snapshot["watermark"]
+    if revision is not None:
+        watermark["revision"] = revision
     k.mark_verified(
         digest(
             encode(
@@ -85,7 +87,9 @@ def submit(records):
         "snapshot": snapshot,
     }
     receipt = k.request(DIRECTORY, frame, k.USERS["reader"])
-    require(receipt["accepted"], ("directory rejected", receipt))
+    require(
+        receipt["accepted"] is accept, ("unexpected directory receipt", receipt, accept)
+    )
 
 
 def facts(sequence=1, *, additional=()):
@@ -140,7 +144,7 @@ def evidence_source():
         try:
             os.setegid(journal.ROOT.stat().st_gid)
             os.seteuid(pwd.getpwnam("freerad").pw_uid)
-            journal.append("wired-switch", {kind: payload}, k.now()["utc_ms"])
+            return journal.append("wired-switch", {kind: payload}, k.now()["utc_ms"])
         finally:
             os.seteuid(0)
             os.setegid(0)
@@ -148,14 +152,14 @@ def evidence_source():
     return emit
 
 
-def begin(emit, sequence):
+def begin(emit, sequence, *, nonce=ID[16:]):
     # NAS timestamps have whole-second granularity. Send an observation
     # later than both service starts without backdating the receipt.
     time.sleep(1.04)
-    emit(
+    token = emit(
         "admission",
         {
-            "id": ID[16:],
+            "id": nonce,
             "mac": mac(0),
             "device_key": mac(0),
             "attachment": "camera",
@@ -167,11 +171,12 @@ def begin(emit, sequence):
             "source": "upstream",
         },
     )
+    require(token is not None, "missing admission receipt")
     started = int(time.time())
     emit(
         "start",
         {
-            "admission_id": ID,
+            "admission_id": token,
             "session_id": SESSION,
             "attachment": "camera",
             "mac": mac(0),

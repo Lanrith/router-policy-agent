@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run the Rust component suites in a disposable Debian initramfs.
 
-No host filesystem sharing, disk image, TAP, external network or device
-passthrough. The first boot constructs a reusable base initramfs. Test
+No host filesystem sharing, TAP, external network or device passthrough.
+Only the cold-boot test uses a disk, an anonymous scratch file for /var/lib. The first boot constructs a reusable base initramfs. Test
 sources, fixtures and binaries are overlaid afresh on every boot.
 """
 
@@ -10,10 +10,13 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +33,7 @@ SUITES = (
     "protocols",
     "service",
     "installed",
+    "rollback",
     "translation",
     "tunnel",
     "owner_tunnel",
@@ -207,6 +211,10 @@ def selected(name):
                 "/kernel/drivers/char/",
                 "/kernel/arch/x86/crypto/",
                 "/kernel/fs/mbcache",
+                "/kernel/fs/ext4/",
+                "/kernel/fs/jbd2/",
+                "/kernel/drivers/block/virtio_blk.",
+                "/kernel/drivers/virtio/",
             )
         )
     return (
@@ -279,8 +287,6 @@ def overlay(args):
     for path in sorted((ROOT / "qualification").rglob("*.py")):
         files[str(path.relative_to(ROOT))] = (stat.S_IFREG | 0o644, path.read_bytes())
     if args.suite == "directory":
-        import tempfile
-
         from ldap_guest import stage
 
         with tempfile.TemporaryDirectory() as name:
@@ -316,6 +322,95 @@ def overlay(args):
     return {path: hashlib.sha256(data).hexdigest() for path, (_, data) in files.items()}
 
 
+COLD_BOOTS = ("enforce", "inert", "restore")
+STATE_BYTES = 48 * 1024 * 1024
+
+
+@contextmanager
+def history_volume(suite):
+    """The process can pass only its own empty, unlinked regular file to QEMU."""
+    if suite != "rollback":
+        yield None
+        return
+
+    with tempfile.TemporaryFile() as image:
+        fd = image.fileno()
+        meta = os.fstat(fd)
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink or meta.st_size:
+            raise ValueError("Expected an anonymous empty history volume")
+        image.truncate(STATE_BYTES)
+        subprocess.run(
+            [
+                "mke2fs",
+                "-q",
+                "-t",
+                "ext4",
+                "-L",
+                "lr-test-state",
+                "-E",
+                "lazy_itable_init=0,lazy_journal_init=0",
+                f"/proc/self/fd/{fd}",
+            ],
+            pass_fds=(fd,),
+            stdin=subprocess.DEVNULL,
+            check=True,
+        )
+        yield fd
+
+
+def boot(args, log, shift, phase, volume):
+    work = args.work
+    disk = []
+    if phase:
+        if args.suite != "rollback" or phase not in COLD_BOOTS or volume is None:
+            raise ValueError("Unrecognized cold boot")
+        disk = [
+            "-drive",
+            f"if=none,id=history,file=/proc/self/fd/{volume},format=raw",
+            "-device",
+            "virtio-blk-pci,drive=history,serial=lr-test-state",
+        ]
+    return subprocess.run(
+        [
+            "qemu-system-x86_64",
+            "-machine",
+            "q35,accel=tcg",
+            "-cpu",
+            "max",
+            "-smp",
+            "1",
+            "-m",
+            "2048",
+            "-icount",
+            f"shift={shift},sleep=off",
+            "-nodefaults",
+            "-nic",
+            "none",
+            "-display",
+            "none",
+            "-monitor",
+            "none",
+            "-serial",
+            "stdio",
+            "-no-reboot",
+            *disk,
+            "-kernel",
+            str(work / "vmlinuz"),
+            "-initrd",
+            str(work / "initrd"),
+            "-append",
+            "console=ttyS0 rdinit=/init panic=1 loglevel=4 nokaslr lanrith.policy_test=disposable"
+            + (" lanrith.phase=" + phase if phase else ""),
+        ],
+        pass_fds=() if volume is None else (volume,),
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        timeout=1_950 if args.suite == "radius_matrix" else 480,
+        check=False,
+    )
+
+
 def execute(args):
     work = args.work
     work.mkdir(parents=True, exist_ok=True)
@@ -346,54 +441,27 @@ def execute(args):
             *sorted((ROOT / "crates").rglob("*.rs")),
         ]
     }
+    phases = COLD_BOOTS if args.suite == "rollback" else ("",)
+    if args.suite == "rollback":
+        inputs["cold_boots"] = list(phases)
+        inputs["history_bytes"] = STATE_BYTES
     prefix = work / args.suite
     prefix.with_suffix(".inputs.json").write_text(
         json.dumps(inputs, indent=2, sort_keys=True) + "\n"
     )
     console = prefix.with_suffix(".log")
-    with console.open("wb") as log:
-        proc = subprocess.run(
-            [
-                "qemu-system-x86_64",
-                "-machine",
-                "q35,accel=tcg",
-                "-cpu",
-                "max",
-                "-smp",
-                "1",
-                "-m",
-                "2048",
-                "-icount",
-                f"shift={shift},sleep=off",
-                "-nodefaults",
-                "-nic",
-                "none",
-                "-display",
-                "none",
-                "-monitor",
-                "none",
-                "-serial",
-                "stdio",
-                "-no-reboot",
-                "-kernel",
-                str(work / "vmlinuz"),
-                "-initrd",
-                str(work / "initrd"),
-                "-append",
-                "console=ttyS0 rdinit=/init panic=1 loglevel=4 nokaslr lanrith.policy_test=disposable",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            timeout=1_950 if args.suite == "radius_matrix" else 480,
-            check=False,
-        )
-    lines = console.read_text(errors="replace").splitlines()
-    success = (
-        proc.returncode == 0
-        and lines.count("POLICY_VM_PASS " + args.suite) == 1
-        and "POLICY_VM_FAIL" not in lines
-    )
+    success = False
+    with console.open("w+b") as log, history_volume(args.suite) as volume:
+        for phase in phases:
+            start = log.tell()
+            proc = boot(args, log, shift, phase, volume)
+            log.seek(start)
+            lines = log.read().decode(errors="replace").splitlines()
+            tag = args.suite + ("/" + phase if phase else "")
+            markers = [line for line in lines if line.startswith("POLICY_VM_")]
+            success = proc.returncode == 0 and markers == ["POLICY_VM_PASS " + tag]
+            if not success:
+                break
     result = {
         "suite": args.suite,
         "result": "pass" if success else "fail",

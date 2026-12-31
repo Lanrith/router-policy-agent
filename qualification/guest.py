@@ -38,7 +38,9 @@ def start():
     if suite != "selfcheck":
         import importlib
 
-        importlib.import_module("qualification." + suite).main()
+        result = importlib.import_module("qualification." + suite).main()
+        if suite == "rollback":
+            suite += "/" + result
     print("POLICY_VM_PASS " + suite, flush=True)
 
 

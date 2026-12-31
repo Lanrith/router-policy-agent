@@ -54,7 +54,7 @@ jobs:
       - name: Prepare build tools and guest fixtures
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg qemu-system-x86 ldap-utils slapd python3-yaml python3-zstandard
+          sudo apt-get install -y dpkg e2fsprogs qemu-system-x86 ldap-utils slapd python3-yaml python3-zstandard
           rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
           cargo +1.101.0 install --locked cargo-audit --version 0.23.0
       - name: Check the locked workspace and build all three candidate packages
