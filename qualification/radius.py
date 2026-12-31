@@ -153,7 +153,46 @@ def configure_upstream(policy):
                 Session-Timeout := 1
             }
         }
-        if (&User-Name != "02ABCDEF0004") {
+        if (&User-Name == "02ABCDEF0016") {
+            update reply {
+                Tunnel-Type:1 := VLAN
+                Tunnel-Medium-Type:1 := IEEE-802
+                Tunnel-Private-Group-Id:1 := "22"
+            }
+        }
+        elsif (&User-Name == "02ABCDEF0017") {
+            update reply {
+                Tunnel-Type:31 := VLAN
+                Tunnel-Medium-Type:31 := IEEE-802
+                Tunnel-Private-Group-Id:31 := "22"
+            }
+        }
+        elsif (&User-Name == "02ABCDEF0018") {
+            update reply {
+                Tunnel-Type:1 := VLAN
+                Tunnel-Medium-Type:2 := IEEE-802
+                Tunnel-Private-Group-Id:1 := "22"
+            }
+        }
+        elsif (&User-Name == "02ABCDEF0019") {
+            update reply {
+                Tunnel-Type:1 := VLAN
+                Tunnel-Medium-Type:1 := IEEE-802
+                Tunnel-Private-Group-Id:1 := "22"
+                Tunnel-Type:2 += VLAN
+            }
+        }
+        elsif (&User-Name == "02ABCDEF0020") {
+            update reply {
+                Tunnel-Type:1 := VLAN
+                Tunnel-Medium-Type:1 := IEEE-802
+                Tunnel-Private-Group-Id:1 := "22"
+                Tunnel-Type:31 += VLAN
+                Tunnel-Medium-Type:31 += IEEE-802
+                Tunnel-Private-Group-Id:31 += "22"
+            }
+        }
+        elsif (&User-Name != "02ABCDEF0004") {
             update reply {
                 Tunnel-Type := VLAN
                 Tunnel-Medium-Type := IEEE-802
@@ -197,6 +236,29 @@ def configure_upstream(policy):
     )
 
 
+def failure_counts(log):
+    """Keep messages, authentication fields and packet contents out of CI."""
+    categories = (
+        "invalid",
+        "error",
+        "failed",
+        "timeout",
+        "permission denied",
+        "unknown",
+        "cannot",
+        "parse",
+        "timed out",
+        "could not",
+        "unexpected",
+    )
+    with log.open("rb") as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 16_384))
+        tail = stream.read(16_384).lower()
+    return {
+        label: count for label in categories if (count := tail.count(label.encode()))
+    }
+
+
 @contextmanager
 def daemon(root):
     log = root.with_suffix(".log")
@@ -210,51 +272,14 @@ def daemon(root):
             start = time.monotonic()
             while "Ready to process requests" not in log.read_text():
                 if process.poll() is not None or time.monotonic() - start > 16:
-                    errors = [
-                        line
-                        for line in log.read_text().splitlines()
-                        if any(
-                            word in line.lower()
-                            for word in (
-                                "error",
-                                "invalid",
-                                "failed",
-                                "unable",
-                                "expected",
-                                "unknown",
-                                "parse",
-                                "cannot",
-                            )
-                        )
-                    ]
-                    raise RuntimeError((root.name, errors[-8:]))
+                    raise RuntimeError((root.name, "server startup failed"))
                 time.sleep(0.03)
             yield
         except Exception:
-            for entry in log.read_text().splitlines()[-160:]:
-                if (
-                    any(
-                        word in entry.lower()
-                        for word in (
-                            "failed",
-                            "error",
-                            "timed out",
-                            "timeout",
-                            "access-reject",
-                            "unexpected",
-                            "lanrith_decide:",
-                            "lanrith_receipt:",
-                            "accounting-response",
-                            "invalid",
-                            "could not",
-                            "permission denied",
-                        )
-                    )
-                    and "password" not in entry.lower()
-                    and "secret" not in entry.lower()
-                ):
-                    safe = re.sub(r"(?i)[a-f0-9]{32,}", "[redacted]", entry)
-                    print(root.name, safe[:240], flush=True)
+            print(
+                json.dumps({"service": root.name, "failures": failure_counts(log)}),
+                flush=True,
+            )
             raise
         finally:
             process.terminate()
@@ -385,7 +410,7 @@ def login(policy, n, port, expected, vlan=None, ssid="", extra="", duplicate=Fal
     output = send(policy, fields + extra, wifi=bool(ssid), duplicate=duplicate)
     require(
         output.startswith("Access-" + expected),
-        (n, port, ssid, expected, output.splitlines()[0]),
+        ("unexpected proxy decision", n, port, bool(ssid), expected),
     )
     require("TEST-" not in output, "upstream attribute escaped filtering")
     if vlan is None:
@@ -576,6 +601,19 @@ def check_selectors(policy):
         answer = send(policy, identity + fields, wifi=True)
         require(answer.startswith("Access-Reject"), ("ambiguous SSID accepted", fields))
     login(policy, 2, 6, "Reject", extra="NAS-Port-Type = Wireless-802.11\n")
+    station = f'Calling-Station-Id = "{mac}"\n'
+    for case, invalid in [
+        ("absent station", identity.replace(station, "")),
+        ("ambiguous station", identity + station),
+        (
+            "conflicting station",
+            identity.replace(station, 'Calling-Station-Id = "02ABCDEF0004"\n'),
+        ),
+        ("duplicate identity", identity + f'User-Name = "{mac}"\n'),
+        ("unsupported service", identity + "Service-Type = Framed-User\n"),
+    ]:
+        answer = send(policy, invalid + "NAS-Port = 6\n")
+        require(answer.startswith("Access-Reject"), ("invalid fixture accepted", case))
     require(
         upstream.read_text().count("Received Access-Request") == before
         and len(journal()) == cursor,
@@ -641,6 +679,18 @@ def main():
                 "wrong upstream transaction count",
             )
             account(policy, success)
+            for tag in [16, 17]:
+                login(policy, tag, 5, "Accept", 22)
+                login(policy, tag, 6, "Accept")
+                require(
+                    journal()[-1]["event"]["admission"]["supplied_vlan"] == 22,
+                    "tagged receipt",
+                )
+            for tag in [18, 19, 20]:
+                login(policy, tag, 5, "Reject")
+                login(policy, tag, 6, "Reject")
+                login(policy, tag, None, "Reject", ssid="Camera")
+            print("T12 coherent, mismatched and duplicate VLAN tags passed", flush=True)
             mappings(policy)
         login(policy, 1, 5, "Reject")
         login(policy, 1, 6, "Reject")
