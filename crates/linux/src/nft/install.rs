@@ -1,0 +1,282 @@
+//! A bank is unreachable until both guards and the revision are published
+//! in the same generation-checked kernel transaction. Each dump is taken
+//! through a new kernel socket independently of the write acknowledgement.
+use super::{
+    Error, Result, generation,
+    objects::{Bank, Element, Manifest, ROLES, Role, Table, Transaction, valid_duration},
+    plane::{Plane, Routes},
+    seal::Seal,
+};
+use crate::{
+    clock,
+    writer::{Outcome, Publish, Readback},
+};
+use policy::timing::{Clock, Profile};
+use reconcile::{config::Installation, engine::Revision};
+
+const GATES: [Role; 2] = [Role::Gate(Table::Inet), Role::Gate(Table::Egress)];
+
+fn advance(before: u32, transaction: Transaction) -> Result<u32> {
+    let after = transaction.commit()?;
+    if after != before.wrapping_add(1) || after == 0 {
+        return Err(Error::Generation);
+    }
+    Ok(after)
+}
+
+fn ensure(expected: u32) -> Result<()> {
+    if generation() != Ok(expected) {
+        return Err(Error::Generation);
+    }
+    Ok(())
+}
+
+fn marker(rev: Revision) -> Vec<u8> {
+    [
+        rev.writer_epoch.to_be_bytes(),
+        rev.generation.to_be_bytes(),
+        rev.topology_generation.to_be_bytes(),
+    ]
+    .concat()
+}
+
+pub fn empty(seal: &Seal) -> Result<Readback> {
+    let expected = seal.inspect()?;
+    for bank in [Bank::A, Bank::B] {
+        for role in GATES {
+            if !role.dump(bank)?.is_empty() {
+                return Err(Error::Verification);
+            }
+        }
+    }
+    ensure(expected)?;
+    Ok(Readback {
+        outcome: Outcome::Empty,
+        revision: None,
+        entries: 0,
+        remaining_ms: 0,
+        inspected_ms: clock::sample().utc_ms,
+        unsupported: 0,
+    })
+}
+
+pub fn withdraw(seal: &Seal) -> Result<Readback> {
+    let expected = seal.inspect()?;
+    let mut transaction = Transaction::new(expected)?;
+    for bank in [Bank::A, Bank::B] {
+        for role in GATES {
+            transaction.clear(bank, role)?;
+        }
+    }
+    // An empty flush alone need not advance the kernel's generation.
+    // This unreachable marker fences already prepared activations.
+    transaction.clear(Bank::A, Role::Revision)?;
+    transaction.insert(
+        Bank::A,
+        Role::Revision,
+        &[Element::plain(vec![0; 24], clock::boot_ms() + 1000)],
+        50,
+    )?;
+    advance(expected, transaction)?;
+    empty(seal)
+}
+
+struct Active {
+    revision: Revision,
+    until: u64,
+    bank: Bank,
+    generation: u32,
+    plane: Plane,
+    manifest: Manifest,
+}
+
+impl Active {
+    fn inspect(&self, margin: u64) -> Result<Readback> {
+        ensure(self.generation)?;
+        let mut remaining_ms = u64::MAX;
+        for role in GATES.into_iter().chain([Role::Revision]) {
+            let start = clock::boot_ms();
+            let entries = role.dump(self.bank)?;
+            let end = clock::boot_ms();
+            let [entry] = entries.as_slice() else {
+                return Err(Error::Verification);
+            };
+            let expected = if role == Role::Revision {
+                marker(self.revision)
+            } else {
+                vec![0; 4]
+            };
+            if entry.key != expected || !valid_duration(self.until, entry.until, start, end, margin)
+            {
+                return Err(Error::Verification);
+            }
+            remaining_ms = remaining_ms.min(entry.until);
+        }
+        for role in GATES {
+            if !role.dump(self.bank.other())?.is_empty() {
+                return Err(Error::Verification);
+            }
+        }
+        self.manifest.verify(self.bank, margin)?;
+        ensure(self.generation)?;
+        let now = clock::sample();
+        remaining_ms = remaining_ms.min(self.until.saturating_sub(now.boot_ms + margin));
+        if remaining_ms == 0 {
+            return Err(Error::InspectionTimeout);
+        }
+        Ok(Readback {
+            outcome: Outcome::Verified,
+            revision: Some(self.revision),
+            remaining_ms,
+            inspected_ms: now.utc_ms,
+            entries: self.plane.count(),
+            unsupported: self.plane.unsupported,
+        })
+    }
+
+    fn stage(&mut self, margin: u64) -> Result<()> {
+        let mut clear = Transaction::new(self.generation)?;
+        for role in ROLES {
+            clear.clear(self.bank, role)?;
+        }
+        // A completely empty inactive bank may produce an empty batch.
+        let after = clear.commit()?;
+        if after != self.generation && after != self.generation.wrapping_add(1) {
+            return Err(Error::Generation);
+        }
+        self.generation = after;
+        for (role, items) in &self.manifest.0 {
+            for batch in items.chunks(192) {
+                if clock::boot_ms() + margin >= self.until {
+                    return Err(Error::Staging);
+                }
+                let mut tx = Transaction::new(self.generation)?;
+                tx.insert(self.bank, *role, batch, margin)?;
+                self.generation = advance(self.generation, tx)?;
+            }
+        }
+        self.manifest.verify(self.bank, margin)?;
+        ensure(self.generation)
+    }
+
+    fn activate(&mut self, margin: u64) -> Result<()> {
+        let mut tx = Transaction::new(self.generation)?;
+        for bank in [Bank::A, Bank::B] {
+            for role in GATES {
+                tx.clear(bank, role)?;
+            }
+            tx.clear(bank, Role::Revision)?;
+        }
+        let version = Element::plain(marker(self.revision), self.until);
+        tx.insert(self.bank, Role::Revision, &[version], margin)?;
+        for gate in GATES {
+            tx.insert(
+                self.bank,
+                gate,
+                &[Element::plain(vec![0; 4], self.until)],
+                margin,
+            )?;
+        }
+        let expected = self.generation;
+        self.generation = match advance(expected, tx) {
+            Ok(next) => next,
+            // A lost acknowledgement is not grounds to resubmit. Treat
+            // only a complete independent read of that exact revision as success.
+            Err(_) if generation() == Ok(expected.wrapping_add(1)) => expected.wrapping_add(1),
+            Err(error) => return Err(error),
+        };
+        Ok(())
+    }
+}
+
+pub struct Backend {
+    seal: Seal,
+    site: Installation,
+    profile: Profile,
+    last: Option<Revision>,
+    current: Option<Active>,
+}
+
+impl Backend {
+    pub fn open(seal: Seal, site: Installation, profile: Profile) -> Result<Self> {
+        withdraw(&seal)?;
+        Ok(Self {
+            seal,
+            site,
+            profile,
+            current: None,
+            last: None,
+        })
+    }
+    pub fn inspect(&self) -> Result<Readback> {
+        if let Some(active) = &self.current {
+            active.inspect(self.profile.timing().timer_error_ms)
+        } else {
+            empty(&self.seal)
+        }
+    }
+    pub fn clear(&mut self) -> Result<Readback> {
+        self.current = None;
+        withdraw(&self.seal)
+    }
+    pub fn publish(
+        &mut self,
+        request: &Publish,
+        routes: &Routes,
+        mut check: impl FnMut() -> Result<Clock>,
+        issue: impl FnMut() -> Result<u32>,
+    ) -> Result<Readback> {
+        let now = check()?;
+        request.validate(&self.site, self.profile, self.last, now)?;
+        routes.validate(&self.site, self.profile, now, &self.seal.interfaces)?;
+        let margin = self.profile.timing().timer_error_ms;
+        self.last = Some(request.revision);
+        let generation = self.seal.inspect()?;
+        let prior = self.current.as_ref();
+        if prior.is_some_and(|active| active.generation != generation) {
+            return Err(Error::Generation);
+        }
+        let prior = prior.filter(|active| active.until > now.boot_ms + 2 * margin);
+        let plane = Plane::project(request, routes, now, prior.map(|a| &a.plane), issue)?;
+        let manifest = plane.manifest()?;
+        let unchanged = prior.is_some_and(|active| active.manifest == manifest);
+        let bank = if unchanged {
+            prior.ok_or(Error::Verification)?.bank
+        } else {
+            self.current.as_ref().map_or(Bank::A, |a| a.bank.other())
+        };
+        let until = self
+            .profile
+            .guard(request.anchor)
+            .earlier(self.profile.guard(routes.sampled))
+            .boot_ms();
+        let mut next = Active {
+            revision: request.revision,
+            until,
+            bank,
+            generation,
+            plane,
+            manifest,
+        };
+        if unchanged {
+            next.manifest.verify(bank, margin)?
+        } else {
+            next.stage(margin)?
+        }
+        let fresh = check()?;
+        fresh.check(now, self.profile).map_err(|_| Error::Clock)?;
+        if fresh.boot_ms + margin >= until
+            || next.plane.continuity.is_some_and(|end| {
+                end.min(prior.map_or(0, |a| a.until)) <= fresh.boot_ms + 2 * margin
+            })
+            || request.grants.iter().any(|g| g.remaining(fresh) <= margin)
+        {
+            return Err(Error::ActivationTimeout);
+        }
+        next.activate(margin)?;
+        let inspected = next.inspect(margin)?;
+        check()?;
+        self.current = Some(next);
+        Ok(inspected)
+    }
+}

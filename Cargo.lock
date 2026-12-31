@@ -221,8 +221,9 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2",
+ "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -687,12 +688,15 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 name = "linux"
 version = "0.1.0"
 dependencies = [
+ "evidence",
+ "ipnet",
  "policy",
  "reconcile",
  "rustix",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

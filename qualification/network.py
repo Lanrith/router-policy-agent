@@ -1,0 +1,307 @@
+"""Root-only guest harness. Each endpoint lives in a distinct private network."""
+
+import json
+import os
+import selectors
+import socket
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def require(ok, detail):
+    if not ok:
+        raise AssertionError(detail)
+
+
+def isolated():
+    require(
+        os.getpid() == 1 or os.environ.get("POLICY_ISOLATED_TEST") == "yes",
+        "Guest only",
+    )
+    require(
+        os.geteuid() == 0 and os.listdir("/sys/class/net") == ["lo"],
+        "Isolated loopback required",
+    )
+
+
+def run(*args, **kw):
+    return subprocess.run(
+        args, check=True, text=True, stdout=subprocess.PIPE, **kw
+    ).stdout
+
+
+def ip(*args):
+    return run("ip", *args)
+
+
+def endpoint(index, version):
+    return (
+        ["192.0.2.2", "198.51.100.2"] if version == 4 else ["fd00:1::2", "fd00:2::2"]
+    )[index]
+
+
+def mac(index):
+    return "02:00:00:00:00:0" + str(index + 2)
+
+
+def family(version):
+    return socket.AF_INET if version == 4 else socket.AF_INET6
+
+
+class Peer:
+    def __init__(self, index):
+        self.index = index
+        self.responses = {}
+        self.clients = {}
+        self.accepted = {}
+        self.history = []
+        self.count = 0
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(sys.stdin, selectors.EVENT_READ, self.request)
+
+    def configure(self):
+        index = self.index
+        dev = f"peer{index}"
+        ip("link", "set", "lo", "up")
+        ip("link", "set", dev, "address", mac(index), "up")
+        ip("addr", "add", endpoint(index, 4) + "/24", "dev", dev)
+        ip("-6", "addr", "add", endpoint(index, 6) + "/64", "dev", dev, "nodad")
+        for version in (4, 6):
+            gateway = endpoint(index, version)[:-1] + "1"
+            ip(
+                "-" + str(version),
+                "route",
+                "add",
+                "default",
+                "via",
+                gateway,
+                "dev",
+                dev,
+            )
+            for port in (9000, 9001, 9002, 9003, 9004, 9010, 9011):
+                tcp = port >= 9010
+                sock = socket.socket(
+                    family(version), socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
+                )
+                if version == 6:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                sock.bind((endpoint(index, version), port))
+                if tcp:
+                    sock.listen(16)
+                self.selector.register(
+                    sock, selectors.EVENT_READ, self.accept if tcp else self.echo
+                )
+        return True
+
+    def echo(self, sock):
+        data, addr = sock.recvfrom(1024)
+        self.history.append((sock.getsockname()[1], data.decode()))
+        sock.sendto(data, addr)
+
+    def accept(self, sock):
+        client, _ = sock.accept()
+        self.selector.register(client, selectors.EVENT_READ, self.stream)
+
+    def stream(self, sock):
+        try:
+            data = sock.recv(1024)
+            if data:
+                self.history.append((sock.getsockname()[1], data.decode()))
+                sock.sendall(data)
+                return
+        except OSError:
+            pass
+        self.selector.unregister(sock)
+        sock.close()
+
+    def probe(self, version, port, timeout=0.18, source=0, target=None):
+        """Send a positive control concurrently. Observe replies on both sockets."""
+        self.count += 1
+        token = f"{self.index}-{self.count}"
+        remote = target or endpoint(1 - self.index, version)
+        with selectors.DefaultSelector() as watches:
+            for which in [9001, port]:
+                tcp = which >= 9010
+                local = 0 if which == 9001 else source
+                key = version, which, local, remote
+                if key not in self.clients:
+                    sock = socket.socket(
+                        family(version),
+                        socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM,
+                    )
+                    sock.settimeout(timeout)
+                    sock.bind((endpoint(self.index, version), local))
+                    if tcp:
+                        try:
+                            sock.connect((remote, which))
+                        except OSError:
+                            sock.close()
+                            continue
+                    self.clients[key] = sock
+                sock = self.clients[key]
+                try:
+                    if tcp:
+                        sock.sendall(token.encode())
+                    else:
+                        sock.sendto(token.encode(), (remote, which))
+                    watches.register(sock, selectors.EVENT_READ, which)
+                except OSError:
+                    continue
+            received = []
+            end = time.monotonic() + timeout
+            while len(received) < 2 and time.monotonic() < end:
+                for event, _ in watches.select(max(0, end - time.monotonic())):
+                    try:
+                        data = event.fileobj.recv(1024)
+                    except OSError:
+                        continue
+                    if data == token.encode():
+                        received.append(event.data)
+                        watches.unregister(event.fileobj)
+            return [token, received]
+
+    def request(self, stream):
+        data = stream.readline()
+        if not data:
+            sys.exit(0)
+        name, *args = json.loads(data)
+        if name == "configure":
+            result = self.configure()
+        elif name == "probe":
+            result = self.probe(*args)
+        elif name == "delivery":
+            result = [p for p, t in self.history if t == args[0]]
+        elif name == "ping":
+            result = (
+                subprocess.run(
+                    ["ping", "-" + str(args[0]), "-c", "1", "-W", "1", args[1]],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                == 0
+            )
+        elif name == "ip":
+            result = ip(*args)
+        else:
+            raise ValueError(name)
+        print(json.dumps(result), flush=True)
+
+    def serve(self):
+        print(json.dumps("isolated"), flush=True)
+        while True:
+            for event, _ in self.selector.select():
+                event.data(event.fileobj)
+
+
+def ask(peer, *args):
+    peer.stdin.write(json.dumps(args) + "\n")
+    peer.stdin.flush()
+    line = peer.stdout.readline()
+    require(line, ("endpoint exited", peer.poll()))
+    return json.loads(line)
+
+
+def probe(peers, origin, version, port, expected, timeout=0.18, source=0, target=None):
+    token, replies = ask(peers[origin], "probe", version, port, timeout, source, target)
+    delivered = ask(peers[1 - origin], "delivery", token)
+    for direction, ports in [("request", delivered), ("reply", replies)]:
+        require(
+            9001 in ports,
+            ("simultaneous static control failed", direction, version, port),
+        )
+        require(
+            (port in ports) == expected,
+            ("packet mismatch", origin, version, port, expected, direction, ports),
+        )
+    print(
+        json.dumps(
+            {
+                "initiator": origin,
+                "family": version,
+                "port": port,
+                "expected": expected,
+                "delivered": port in delivered,
+                "replied": port in replies,
+                "control": True,
+            }
+        ),
+        flush=True,
+    )
+
+
+@contextmanager
+def topology():
+    isolated()
+    peers = []
+    try:
+        for index in range(2):
+            peer = subprocess.Popen(
+                [sys.executable, __file__, str(index)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                preexec_fn=lambda: os.unshare(os.CLONE_NEWNET),
+            )
+            peers.append(peer)
+            require(
+                json.loads(peer.stdout.readline()) == "isolated", "endpoint startup"
+            )
+            lan = f"lan{index}"
+            device = f"peer{index}"
+            ip("link", "add", lan, "type", "veth", "peer", "name", device)
+            ip("link", "set", device, "netns", str(peer.pid))
+            ip("link", "set", lan, "up")
+            ip("addr", "add", endpoint(index, 4)[:-1] + "1/24", "dev", lan)
+            ip(
+                "-6",
+                "addr",
+                "add",
+                endpoint(index, 6)[:-1] + "1/64",
+                "dev",
+                lan,
+                "nodad",
+            )
+            require(ask(peer, "configure"), "configuration")
+            # Synthetic links have fixed neighbours. This is test topology
+            # setup only. Neither service nor policy learns from these entries.
+            for version in (4, 6):
+                addr = endpoint(index, version)
+                ip(
+                    "neigh",
+                    "replace",
+                    addr,
+                    "lladdr",
+                    mac(index),
+                    "nud",
+                    "permanent",
+                    "dev",
+                    lan,
+                )
+                gateway_mac = Path(f"/sys/class/net/{lan}/address").read_text().strip()
+                ask(
+                    peer,
+                    "ip",
+                    "neigh",
+                    "replace",
+                    addr[:-1] + "1",
+                    "lladdr",
+                    gateway_mac,
+                    "nud",
+                    "permanent",
+                    "dev",
+                    device,
+                )
+        Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
+        Path("/proc/sys/net/ipv6/conf/all/forwarding").write_text("1")
+        yield peers
+    finally:
+        for peer in peers:
+            peer.terminate()
+            peer.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    Peer(int(sys.argv[1])).serve()

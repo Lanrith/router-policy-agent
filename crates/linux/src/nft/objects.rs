@@ -1,0 +1,360 @@
+use super::{
+    Error, Result,
+    wire::{self, Attributes, Read},
+};
+use crate::clock;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Bank {
+    A,
+    B,
+}
+impl Bank {
+    pub fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+    fn short(self) -> char {
+        match self {
+            Self::A => 'a',
+            Self::B => 'b',
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[repr(u8)]
+pub enum Table {
+    Inet = 1,
+    Egress = 5,
+}
+impl Table {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Inet => "lanrith",
+            Self::Egress => "lanrith_policy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Family {
+    V4,
+    V6,
+}
+impl Family {
+    pub fn size(self) -> usize {
+        match self {
+            Self::V4 => 4,
+            Self::V6 => 16,
+        }
+    }
+    fn digit(self) -> char {
+        match self {
+            Self::V4 => '4',
+            Self::V6 => '6',
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Role {
+    Gate(Table),
+    Revision,
+    Start(Family),
+    Check(Family),
+    Target(Family),
+    Source(Family),
+    Delivery(Family),
+    Live,
+}
+
+pub const ROLES: [Role; 14] = [
+    Role::Gate(Table::Inet),
+    Role::Gate(Table::Egress),
+    Role::Revision,
+    Role::Start(Family::V4),
+    Role::Start(Family::V6),
+    Role::Check(Family::V4),
+    Role::Check(Family::V6),
+    Role::Target(Family::V4),
+    Role::Target(Family::V6),
+    Role::Source(Family::V4),
+    Role::Source(Family::V6),
+    Role::Delivery(Family::V4),
+    Role::Delivery(Family::V6),
+    Role::Live,
+];
+
+impl Role {
+    pub fn table(self) -> Table {
+        match self {
+            Self::Gate(t) => t,
+            Self::Delivery(_) | Self::Live => Table::Egress,
+            _ => Table::Inet,
+        }
+    }
+    pub fn key_len(self) -> usize {
+        match self {
+            Self::Gate(_) | Self::Live => 4,
+            Self::Revision => 24,
+            Self::Start(f) => 16 + 2 * f.size(),
+            Self::Check(f) => 20 + 2 * f.size(),
+            Self::Source(f) | Self::Delivery(f) => 16 + f.size(),
+            Self::Target(f) => 8 + f.size(),
+        }
+    }
+    pub fn capacity(self) -> usize {
+        match self {
+            Self::Gate(_) | Self::Revision => 1,
+            _ => 16384,
+        }
+    }
+    pub fn name(self, bank: Bank) -> String {
+        let name = match self {
+            Self::Gate(_) => "gate".into(),
+            Self::Revision => "version".into(),
+            Self::Live => "live".into(),
+            Self::Start(f) => format!("start{}", f.digit()),
+            Self::Check(f) => format!("check{}", f.digit()),
+            Self::Target(f) => format!("to{}", f.digit()),
+            Self::Source(f) => format!("in{}", f.digit()),
+            Self::Delivery(f) => format!("out{}", f.digit()),
+        };
+        format!("r3_{}_{name}", bank.short())
+    }
+    fn interval(self) -> bool {
+        matches!(self, Self::Start(_) | Self::Check(_))
+    }
+    fn flags(self) -> u32 {
+        match self {
+            Self::Start(_) | Self::Check(_) => 0x9c,
+            _ => 0x10,
+        }
+    }
+    fn selector(self, bank: Bank) -> Result<Attributes> {
+        let mut data = Attributes::default();
+        data.string(1, self.table().name())?;
+        data.string(2, &self.name(bank))?;
+        Ok(data)
+    }
+    pub fn dump(self, bank: Bank) -> Result<Vec<Element>> {
+        let rows = wire::read(Read::Elements, self.table() as u8, self.selector(bank)?)?;
+        let mut result = Vec::new();
+        for row in rows {
+            if row.family != self.table() as u8
+                || wire::string(&row.body, 1)? != self.table().name()
+                || wire::string(&row.body, 2)? != self.name(bank)
+            {
+                return Err(Error::Contract);
+            }
+            for (_, data) in wire::fields(wire::get(&row.body, 3)?)? {
+                if result.len() >= self.capacity() {
+                    return Err(Error::Capacity);
+                }
+                let read = |kind| -> Result<Option<Vec<u8>>> {
+                    wire::optional(data, kind)?
+                        .map(|v| wire::get(v, 1).map(<[u8]>::to_vec))
+                        .transpose()
+                };
+                let mut element = Element {
+                    key: read(1)?.ok_or(Error::Verification)?,
+                    end: read(10)?,
+                    value: read(2)?,
+                    until: u64::from_be_bytes(
+                        wire::get(data, 5)?
+                            .try_into()
+                            .map_err(|_| Error::Verification)?,
+                    ),
+                };
+                if self.interval() && element.end.is_none() {
+                    element.end = Some(element.key.clone())
+                }
+                element.validate(self)?;
+                result.push(element)
+            }
+        }
+        Ok(result)
+    }
+}
+
+pub fn check_objects() -> Result<()> {
+    let expected: BTreeMap<_, _> = [Bank::A, Bank::B]
+        .into_iter()
+        .flat_map(|bank| {
+            ROLES.into_iter().map(move |role| {
+                (
+                    (
+                        role.table() as u8,
+                        role.table().name().to_owned(),
+                        role.name(bank),
+                    ),
+                    role,
+                )
+            })
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    for row in wire::read(Read::Sets, 0, Attributes::default())? {
+        let data = &row.body;
+        let name = (
+            row.family,
+            wire::string(data, 1)?.to_owned(),
+            wire::string(data, 2)?.to_owned(),
+        );
+        let Some(role) = expected.get(&name) else {
+            continue;
+        };
+        if wire::be32(data, 3)? != role.flags()
+            || wire::be32(data, 5)? as usize != role.key_len()
+            || wire::be32(wire::get(data, 9)?, 1)? as usize != role.capacity()
+            || (role.interval() && wire::be32(data, 7)? != 4)
+            || !seen.insert(name)
+        {
+            return Err(Error::Contract);
+        }
+    }
+    if seen.len() != expected.len() {
+        return Err(Error::Contract);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Element {
+    pub key: Vec<u8>,
+    pub end: Option<Vec<u8>>,
+    pub value: Option<Vec<u8>>,
+    /// Absolute CLOCK_BOOTTIME cutoff when writing. Kernel remaining
+    /// lifetime in milliseconds when returned by a dump.
+    pub until: u64,
+}
+
+impl Element {
+    pub fn plain(key: Vec<u8>, until: u64) -> Self {
+        Self {
+            key,
+            end: None,
+            value: None,
+            until,
+        }
+    }
+    fn validate(&self, role: Role) -> Result<()> {
+        if self.key.len() != role.key_len()
+            || role.interval() != self.end.is_some()
+            || self
+                .end
+                .as_ref()
+                .is_some_and(|end| end.len() != self.key.len() || end < &self.key)
+            || self.value.as_ref().map(Vec::len) != role.interval().then_some(4)
+            || self.until == 0
+        {
+            return Err(Error::Authority);
+        }
+        Ok(())
+    }
+    fn encode(&self, role: Role, margin: u64) -> Result<Attributes> {
+        self.validate(role)?;
+        let mut data = Attributes::default();
+        for (kind, key) in [
+            (1, Some(&self.key)),
+            (10, self.end.as_ref()),
+            (2, self.value.as_ref()),
+        ] {
+            if let Some(bytes) = key {
+                let mut container = Attributes::default();
+                container.add(1, bytes)?;
+                data.nested(kind, container)?;
+            }
+        }
+        let timeout = self.until.saturating_sub(clock::boot_ms() + margin);
+        if timeout == 0 {
+            return Err(Error::ElementTimeout);
+        }
+        data.add(4, &timeout.to_be_bytes())?;
+        Ok(data)
+    }
+}
+
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
+pub struct Manifest(pub BTreeMap<Role, Vec<Element>>);
+
+impl Manifest {
+    pub fn push(&mut self, role: Role, item: Element) -> Result<()> {
+        item.validate(role)?;
+        let set = self.0.entry(role).or_default();
+        if set.len() >= role.capacity() {
+            return Err(Error::Capacity);
+        }
+        set.push(item);
+        Ok(())
+    }
+    pub fn verify(&self, bank: Bank, margin: u64) -> Result<()> {
+        for role in ROLES {
+            if matches!(role, Role::Gate(_) | Role::Revision) {
+                continue;
+            }
+            let start = clock::boot_ms();
+            let mut found = role.dump(bank)?;
+            let finish = clock::boot_ms();
+            let mut expected = self.0.get(&role).cloned().unwrap_or_default();
+            if expected.len() != found.len() {
+                return Err(Error::Verification);
+            }
+            expected.sort_unstable();
+            found.sort_unstable();
+            for (entry, actual) in expected.iter().zip(found) {
+                if entry.key != actual.key
+                    || entry.end != actual.end
+                    || entry.value != actual.value
+                    || !valid_duration(entry.until, actual.until, start, finish, margin)
+                {
+                    return Err(Error::Verification);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn valid_duration(until: u64, remaining: u64, start: u64, finish: u64, margin: u64) -> bool {
+    remaining != 0
+        && remaining.saturating_add(finish) <= until
+        && remaining.saturating_add(start).saturating_add(margin * 3) >= until
+}
+
+pub struct Transaction(wire::Batch);
+impl Transaction {
+    pub fn new(generation: u32) -> Result<Self> {
+        Ok(Self(wire::Batch::new(generation)?))
+    }
+    pub fn clear(&mut self, bank: Bank, role: Role) -> Result<()> {
+        self.0
+            .elements(role.table() as u8, false, role.selector(bank)?)
+    }
+    pub fn insert(
+        &mut self,
+        bank: Bank,
+        role: Role,
+        entries: &[Element],
+        margin: u64,
+    ) -> Result<()> {
+        if entries.is_empty() || entries.len() > role.capacity() {
+            return Err(Error::Capacity);
+        }
+        let mut items = Attributes::default();
+        for entry in entries {
+            items.nested(1, entry.encode(role, margin)?)?
+        }
+        let mut attrs = role.selector(bank)?;
+        attrs.nested(3, items)?;
+        self.0.elements(role.table() as u8, true, attrs)
+    }
+    pub fn commit(self) -> Result<u32> {
+        self.0.commit()?;
+        super::generation()
+    }
+}

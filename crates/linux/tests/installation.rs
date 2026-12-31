@@ -1,0 +1,201 @@
+//! Invoked only by the isolated network harness after it has provisioned
+//! the owner program and two synthetic interfaces in a disposable namespace.
+use evidence::binding::{Network, Topology};
+use linux::{
+    clock,
+    nft::{
+        install::Backend,
+        plane::{Class, DYNAMIC, Link, Route, Routes},
+        seal::{Seal, fingerprint},
+    },
+    writer::{Grant, Outcome, Publish},
+};
+use policy::{
+    Direction, Peer, Service,
+    decision::{Attachment, Endpoint, Location},
+    schema::Interval,
+    timing::Timing,
+};
+use reconcile::{config::Installation, engine::Revision};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn link(name: &str) -> Attachment {
+    Attachment {
+        network: name.into(),
+        interface: name.into(),
+        parent: name.into(),
+        routing_domain: 0,
+        incarnation: 1,
+        vlan: 0,
+    }
+}
+
+fn grant() -> Grant {
+    let now = clock::sample();
+    Grant {
+        endpoint: Endpoint {
+            address: "192.0.2.2".parse().unwrap(),
+            location: Location::Network {
+                link: link("lan0"),
+                prefix: "192.0.2.0/24".parse().unwrap(),
+                mac: "02:00:00:00:00:02".into(),
+            },
+        },
+        episode: "e".repeat(64),
+        direction: Direction::FromDevice,
+        peer: Peer::Network("lan1".into()),
+        service: Service::Tcp(vec![Interval {
+            from: 4000.try_into().unwrap(),
+            to: 4010.try_into().unwrap(),
+        }]),
+        expires_ms: now.utc_ms + 60_000,
+        expires_boot_ms: now.boot_ms + 60_000,
+    }
+}
+
+fn fixture() -> (Installation, Routes, Publish) {
+    let now = clock::sample();
+    let mut networks = Vec::new();
+    let mut routes = Vec::new();
+    let mut interfaces = BTreeMap::new();
+    for (name, index, prefix) in [("lan0", 2, "192.0.2.0/24"), ("lan1", 3, "198.51.100.0/24")] {
+        networks.push(Network {
+            link: link(name),
+            prefixes: vec![prefix.parse().unwrap()],
+        });
+        routes.push(Route {
+            interface: name.into(),
+            prefix: prefix.parse().unwrap(),
+            class: Class::Network(name.into()),
+        });
+        interfaces.insert(
+            name.into(),
+            Link {
+                index,
+                incarnation: 1,
+            },
+        );
+    }
+    let site = Installation {
+        owner_revision: "c".repeat(64),
+        issuer: "lab".into(),
+        directory_authority: "d".repeat(64),
+        nas_interval_ms: 60000,
+        topology: Topology {
+            schema: 1,
+            generation: 1,
+            networks,
+            ports: vec![],
+        },
+        timing: Timing::default(),
+        capacity: 1024,
+        migration: None,
+    };
+    let routes = Routes {
+        schema: 1,
+        topology_generation: 1,
+        generation: 1,
+        sampled: now,
+        interfaces,
+        routes,
+        wan_online: false,
+        unsupported_paths: 0,
+    };
+    let request = Publish {
+        schema: 1,
+        owner_revision: site.owner_revision.clone(),
+        revision: Revision {
+            writer_epoch: 1,
+            generation: 1,
+            topology_generation: 1,
+        },
+        anchor: now,
+        grants: vec![grant()],
+    };
+    (site, routes, request)
+}
+
+#[test]
+#[ignore = "requires the owner program in a disposable network namespace"]
+fn isolated_publication() {
+    assert_eq!(std::env::var("RPA_DISPOSABLE_NET").as_deref(), Ok("1"));
+    let names: BTreeSet<_> = std::fs::read_dir("/sys/class/net")
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        BTreeSet::from(["lo".into(), "lan0".into(), "lan1".into()])
+    );
+    let (site, mut routes, mut request) = fixture();
+    let profile = site.timing.validate(60000).unwrap();
+    let seal = Seal {
+        schema: 1,
+        owner_revision: site.owner_revision.clone(),
+        topology_generation: 1,
+        kernel_sha256: fingerprint().unwrap().1,
+        ruleset_sha256: "a".repeat(64),
+        extension_sha256: "b".repeat(64),
+        interfaces: BTreeSet::from(["lan0".into(), "lan1".into()]),
+    };
+    let mut backend = Backend::open(seal, site, profile).unwrap();
+    let mut token = DYNAMIC;
+    let mut issue = || {
+        token += 1;
+        Ok(token)
+    };
+    for i in 1..=5 {
+        if i == 3 {
+            let mut narrow = request.grants[0].clone();
+            narrow.service = Service::Tcp(vec![Interval {
+                from: 4004.try_into().unwrap(),
+                to: 4005.try_into().unwrap(),
+            }]);
+            request.grants.push(narrow)
+        }
+        if i == 4 {
+            request.grants.remove(0);
+        }
+        if i == 5 {
+            request.grants.clear()
+        }
+        routes.sampled = clock::sample();
+        request.anchor = routes.sampled;
+        request.revision.generation = i;
+        let response = backend
+            .publish(&request, &routes, || Ok(clock::sample()), &mut issue)
+            .unwrap();
+        assert_eq!(response.outcome, Outcome::Verified);
+        assert_eq!(
+            response.entries,
+            match i {
+                3 => 3,
+                5 => 0,
+                _ => 1,
+            }
+        );
+        assert_eq!(backend.inspect().unwrap().revision, Some(request.revision));
+        assert!(
+            backend
+                .publish(&request, &routes, || Ok(clock::sample()), &mut issue)
+                .is_err()
+        );
+    }
+    assert_eq!(backend.clear().unwrap().outcome, Outcome::Empty);
+}
+
+#[test]
+fn authority_rejects_overlapping_routes_and_untrusted_updates() {
+    let (site, mut routes, mut request) = fixture();
+    let now = clock::sample();
+    let profile = site.timing.validate(60000).unwrap();
+    let names = routes.interfaces.keys().cloned().collect();
+    assert!(routes.validate(&site, profile, now, &names).is_ok());
+    routes.routes[1].prefix = "192.0.2.128/25".parse().unwrap();
+    assert!(routes.validate(&site, profile, now, &names).is_err());
+    request.grants[0].expires_boot_ms = now.boot_ms + 91_000;
+    assert!(request.validate(&site, profile, None, now).is_err());
+    request.grants[0].expires_boot_ms = now.boot_ms + 10_000;
+    request.grants[0].peer = Peer::Network("unmapped".into());
+    assert!(request.validate(&site, profile, None, now).is_err());
+}

@@ -1,0 +1,350 @@
+//! One task owns all policy revisions. Each role has a separate bounded
+//! listener so a blocked diagnostic or a slow LDAP frame cannot serialize
+//! evidence processing. Each listener allows one outstanding request.
+use crate::{
+    COLLECTOR, Failure, HELPER, HISTORY, MAX_BATCH, MAX_CONFIG, READER, RECONCILER, Result,
+    collector::{Ack, Update},
+    event, service,
+    status::{self, Health, Query},
+};
+use evidence::directory::{MAX_SNAPSHOT, Snapshot};
+use linux::{
+    clock, files, ipc,
+    writer::{Outcome, Publish, Readback, Request},
+};
+use policy::timing::{Clock, Profile};
+use reconcile::{
+    config::Mode,
+    engine::{Engine, Proposal},
+    state::Store,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{path::Path, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{Instant, MissedTickBehavior},
+};
+
+type Message<T, R> = (T, oneshot::Sender<R>);
+type Inbox<T, R> = mpsc::Receiver<Message<T, R>>;
+
+fn listener<T: DeserializeOwned + Send + 'static, R: Serialize + Send + Sync + 'static>(
+    path: &str,
+    uid: u32,
+    limit: usize,
+    reply_limit: usize,
+) -> Result<Inbox<T, R>> {
+    let socket = ipc::bind(path)?;
+    let (sender, receiver) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let budget = Duration::from_millis(500);
+        loop {
+            let Ok((mut stream, _)) = socket.accept().await else {
+                break;
+            };
+            if ipc::authenticate(&stream, uid).is_err() {
+                continue;
+            }
+            let Ok(value) = ipc::receive::<T>(&mut stream, limit, budget).await else {
+                continue;
+            };
+            let (reply, answer) = oneshot::channel();
+            if sender.send((value, reply)).await.is_err() {
+                break;
+            }
+            if let Ok(Ok(result)) = tokio::time::timeout(budget, answer).await {
+                let _ = ipc::send(&mut stream, &result, reply_limit, budget).await;
+            }
+        }
+    });
+    Ok(receiver)
+}
+
+struct Owner {
+    mode: Mode,
+    owner_revision: String,
+    profile: Profile,
+    writer: Option<u32>,
+    engine: Engine,
+    health: Health,
+}
+
+impl Owner {
+    fn now(&mut self) -> Result<Clock> {
+        match clock::trusted(self.profile) {
+            Ok(now) => {
+                self.engine.observe_clock(now)?;
+                self.health.clock_trusted = true;
+                Ok(now)
+            }
+            Err(e) => {
+                self.health.clock_trusted = false;
+                self.engine.invalidate_clock(clock::sample());
+                self.health.changed();
+                Err(e.into())
+            }
+        }
+    }
+
+    async fn submit(&mut self, request: Request) -> Result<Readback> {
+        let budget = (self.profile.timing().withdrawal_ms / 4).clamp(20, 500);
+        Ok(ipc::request(
+            ipc::WRITER,
+            self.writer.ok_or(Failure::Mode)?,
+            &request,
+            MAX_BATCH,
+            4096,
+            Duration::from_millis(budget),
+        )
+        .await?)
+    }
+
+    async fn withdraw(&mut self) -> Result<()> {
+        if self.mode == Mode::Shadow {
+            return Ok(());
+        }
+        self.health.inspected = None;
+        let result = self.submit(Request::Withdraw {}).await?;
+        if result.outcome != Outcome::Empty || result.entries != 0 {
+            return Err(Failure::Refused);
+        }
+        self.health.inspected_ms = Some(result.inspected_ms);
+        Ok(())
+    }
+
+    async fn publish(&mut self, plan: Proposal) -> Result<()> {
+        let revision = plan.revision;
+        self.health.report = plan.report.clone();
+        self.health.desired = Some(revision);
+        let mut limited = false;
+        let mut verified = None;
+        if self.mode == Mode::Enforce {
+            let anchor = self.engine.batch().ok_or(Failure::Mismatch)?.anchor;
+            let request = Publish::new(&self.owner_revision, anchor, &plan)?;
+            let now = self.now()?;
+            self.engine.check(&plan, now)?;
+            self.health.submitted = Some(revision);
+            let response = self.submit(Request::Publish(request)).await?;
+            self.health.acknowledged = response.revision;
+            let now = self.now()?;
+            if response.outcome != Outcome::Verified
+                || response.revision != Some(revision)
+                || response.inspected_ms < anchor.utc_ms
+                || response.inspected_ms > now.utc_ms
+                || response.remaining_ms <= now.utc_ms - response.inspected_ms
+            {
+                return Err(reconcile::engine::Error::Verification.into());
+            }
+            limited = response.unsupported != 0;
+            verified = response.revision;
+            self.health.inspected = verified;
+            self.health.inspected_ms = Some(response.inspected_ms);
+        }
+        let now = self.now()?;
+        let different = self.engine.current().len() != plan.desired.len()
+            || self
+                .engine
+                .current()
+                .iter()
+                .zip(&plan.desired)
+                .any(|(a, b)| {
+                    a.provenance != b.provenance
+                        || a.device != b.device
+                        || a.deadline.utc_ms() != b.deadline.utc_ms()
+                });
+        self.engine.finish(plan, now, verified)?;
+        if different {
+            self.health.changed()
+        }
+        self.health.generation_at_ms = Some(now.utc_ms);
+        let report = &self.health.report;
+        let reason = if limited {
+            "unsupported_path"
+        } else if report.overflow {
+            "capacity"
+        } else if report.invalid_groups > 0 {
+            "invalid_groups"
+        } else if report.stale_bindings > 0 || report.inactive_rules > 0 {
+            "stale_evidence"
+        } else if self.mode == Mode::Shadow {
+            "predicted"
+        } else {
+            "verified"
+        };
+        self.health.record(reason, false);
+        Ok(())
+    }
+
+    async fn refresh(&mut self) -> Result<()> {
+        let now = self.now()?;
+        let plan = self.engine.prepare(now)?;
+        self.publish(plan).await
+    }
+
+    async fn failed(&mut self, error: Failure) {
+        let reason = error.to_string();
+        let wait = reason == "waiting";
+        let first = self.health.reason != reason;
+        self.health.record(&reason, !wait);
+        if first && !wait {
+            event(&reason, self.health.failures)
+        }
+        if self.mode == Mode::Enforce
+            && (self.health.submitted.is_some() || first)
+            && self.withdraw().await.is_err()
+        {
+            self.health.record("installation_unverified", true)
+        }
+    }
+
+    async fn collect(&mut self, update: Update) -> Ack {
+        let mut ack = Ack {
+            accepted: false,
+            checkpoint: None,
+        };
+        match update {
+            Update::Resume {} => {
+                ack.accepted = true;
+                ack.checkpoint = self.engine.history().journal.clone();
+            }
+            Update::Unavailable {} => {
+                if self.engine.disconnect().is_ok() {
+                    self.failed(Failure::Mismatch).await;
+                }
+            }
+            Update::Evidence(batch) => {
+                let started = Instant::now();
+                match self
+                    .now()
+                    .and_then(|now| self.engine.collect(*batch, now).map_err(Into::into))
+                {
+                    Ok(()) => {
+                        // While waiting for the first directory read there is
+                        // no cursor acknowledgement until persistence succeeds.
+                        match self.refresh().await {
+                            Ok(()) => ack.accepted = true,
+                            Err(error) => {
+                                ack.accepted = !matches!(
+                                    error,
+                                    Failure::State(_)
+                                        | Failure::Engine(reconcile::engine::Error::History)
+                                );
+                                self.failed(error).await
+                            }
+                        }
+                    }
+                    Err(error) => self.failed(error).await,
+                }
+                self.health.duration_ms = started.elapsed().as_millis() as u64;
+            }
+        }
+        ack
+    }
+
+    async fn handle_directory(&mut self, snapshot: Snapshot) -> ipc::Receipt {
+        let result = self
+            .now()
+            .and_then(|now| self.engine.directory(snapshot, now).map_err(Into::into));
+        match result {
+            Ok(()) => {
+                if let Err(error) = self.refresh().await {
+                    self.failed(error).await
+                }
+                ipc::Receipt {
+                    accepted: true,
+                    sequence: self.engine.history().generation,
+                }
+            }
+            Err(error) => {
+                self.health.record(&error.to_string(), true);
+                ipc::Receipt {
+                    accepted: false,
+                    sequence: 0,
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn serve() -> Result<()> {
+    let Some(config) = service(RECONCILER)? else {
+        return Ok(());
+    };
+    let mode = config.mode;
+    let profile = config.validate()?.ok_or(Failure::Mode)?;
+    let owner_revision = config
+        .installation
+        .as_ref()
+        .ok_or(Failure::Mode)?
+        .owner_revision
+        .clone();
+    let (writer, durable) = if mode == Mode::Enforce {
+        (
+            Some(files::account(HELPER)?),
+            Some(Store::resume(Path::new(HISTORY))?),
+        )
+    } else {
+        (None, None)
+    };
+    let engine = Engine::start(config, clock::sample(), durable)?;
+    let mut owner = Owner {
+        mode,
+        profile,
+        owner_revision,
+        writer,
+        engine,
+        health: Health::default(),
+    };
+    owner.health.record("initializing", false);
+    let mut directory = listener::<Snapshot, ipc::Receipt>(
+        ipc::DIRECTORY,
+        files::account(READER)?,
+        MAX_SNAPSHOT,
+        1024,
+    )?;
+    let mut batches = listener::<Update, Ack>(
+        ipc::COLLECTION,
+        files::account(COLLECTOR)?,
+        MAX_BATCH,
+        MAX_BATCH,
+    )?;
+    let mut queries = listener::<Query, Value>(ipc::STATUS, 0, MAX_CONFIG, status::LIMIT)?;
+    let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| Failure::Request)?;
+    let mut watchdog = tokio::time::interval(Duration::from_millis(
+        (profile.timing().withdrawal_ms / 4).clamp(20, 500),
+    ));
+    watchdog.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        owner.health.pending = directory.len() + batches.len();
+        tokio::select! {
+            biased;
+            _=stop.recv()=>return owner.withdraw().await,
+            update=batches.recv()=>{
+                let (update,ack)=update.ok_or(Failure::Request)?;
+                let _=ack.send(owner.collect(update).await);
+            }
+            snapshot=directory.recv()=>{
+                let (snapshot,ack)=snapshot.ok_or(Failure::Request)?;
+                let _=ack.send(owner.handle_directory(snapshot).await);
+            }
+            _=watchdog.tick()=>{
+                match owner.now(){
+                    Ok(now) if owner.engine.batch().is_some_and(|b|profile.guard(b.anchor).remaining(now)==0)=>{
+                        owner.engine.disconnect()?;
+                        owner.failed(reconcile::engine::Error::Expired.into()).await;
+                    }
+                    Err(error)=>owner.failed(error).await,
+                    _=>{}
+                }
+            }
+            query=queries.recv()=>{
+                let (query,reply)=query.ok_or(Failure::Request)?;
+                let mut answer=owner.health.answer(mode,&owner.engine,query);
+                status::without_null(&mut answer);
+                let _=reply.send(answer);
+            }
+        }
+    }
+}

@@ -1,0 +1,354 @@
+"""Exercise the real writer and owner extension on routed synthetic Ethernet."""
+
+import json
+import os
+import pwd
+import shutil
+import socket
+import struct
+import subprocess
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from qualification.network import ask, endpoint, mac, probe, require, run, topology
+
+PREFIX = "/usr/bin/router-policy-"
+STORE = Path("/var/lib/lanrith/policy-v3")
+CONF = Path("/etc/router-policy-agent")
+DATA = Path("/run/lanrith-policy")
+SOCK = "/run/router-policy-helper/writer.sock"
+OWNER = "a" * 64
+LINKS = ["lan0", "lan1"]
+USERS = {"helper": 751, "collector": 752, "reconcile": 753, "reader": 980}
+GROUP = 751
+BASE = """table inet lanrith {
+ chain r3_fallback { }
+ chain tp_owner { ct mark set 0x4c520001 accept; }
+ chain tp_access {
+  udp dport 9001 goto tp_owner
+  tcp dport 9010 goto tp_owner
+  udp dport 9002 drop
+  jump r3_fallback
+  drop
+ }
+ chain forward {
+  type filter hook forward priority 0; policy drop;
+  ct state invalid,untracked drop
+  ct state established,related ct direction reply ct mark 0x4c520001 accept
+  goto tp_access
+ }
+}
+"""
+
+
+def now():
+    return {
+        "boot_ms": time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1000000,
+        "utc_ms": time.time_ns() // 1000000,
+    }
+
+
+def save(path, item, gid=None, uid=0):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(item, separators=(",", ":")) + "\n")
+    os.chown(tmp, uid, gid or 0)
+    tmp.chmod(0o640 if gid is not None else 0o644)
+    tmp.replace(path)
+
+
+def link(index):
+    return dict(
+        network=LINKS[index],
+        interface=LINKS[index],
+        parent=LINKS[index],
+        routing_domain=0,
+        incarnation=1,
+        vlan=0,
+    )
+
+
+def prefix(index, version):
+    return endpoint(index, version)[:-1] + ("0/24" if version == 4 else "/64")
+
+
+def site():
+    return dict(
+        owner_revision=OWNER,
+        issuer="testing",
+        directory_authority="b" * 64,
+        nas_interval_ms=60000,
+        capacity=1024,
+        migration=dict(
+            previous_image="c" * 64,
+            preview_sha256="d" * 64,
+            approved_owner_revision=OWNER,
+        ),
+        topology=dict(
+            schema=1,
+            generation=1,
+            networks=[
+                dict(link=link(i), prefixes=[prefix(i, 4), prefix(i, 6)])
+                for i in range(2)
+            ],
+            ports=[dict(nas_id="wired-switch", attachment="camera", networks=["lan0"])],
+        ),
+    )
+
+
+def refresh():
+    sample = now()
+    save(
+        DATA / "clock.json",
+        dict(
+            schema=1,
+            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            synchronized=True,
+            uncertainty_ms=10,
+            sampled=sample,
+        ),
+    )
+    routes = dict(
+        schema=1,
+        topology_generation=1,
+        generation=1,
+        sampled=sample,
+        wan_online=False,
+        unsupported_paths=0,
+        interfaces={
+            name: dict(index=socket.if_nametoindex(name), incarnation=1)
+            for name in LINKS
+        },
+        routes=[
+            dict(interface=name, prefix=prefix(i, v), **{"class": {"network": name}})
+            for i, name in enumerate(LINKS)
+            for v in (4, 6)
+        ],
+    )
+    save(DATA / "routes.json", routes, GROUP)
+    return sample
+
+
+def prepare_accounts():
+    for role, uid in USERS.items():
+        name = "router-policy-" + role
+        try:
+            require(pwd.getpwnam(name).pw_uid == uid, ("test account", role))
+        except KeyError:
+            with Path("/etc/passwd").open("a") as out:
+                out.write(f"{name}:x:{uid}:{GROUP}::/nonexistent:/usr/sbin/nologin\n")
+    for path in (
+        STORE / "writer",
+        STORE / "history",
+        Path("/run/router-policy-helper"),
+        Path("/run/router-policy-reconcile"),
+    ):
+        path.mkdir(parents=True, exist_ok=True)
+        helper = path.name.endswith(("helper", "writer"))
+        os.chown(path, USERS["helper" if helper else "reconcile"], GROUP)
+        path.chmod(0o750 if str(path).startswith("/run") else 0o700)
+
+
+def args(role, *commands):
+    caps = "-all,+net_admin" if role == "helper" else "-all"
+    return [
+        "setpriv",
+        "--reuid=" + str(USERS[role]),
+        "--regid=" + str(GROUP),
+        "--groups=747" if role == "collector" else "--clear-groups",
+        "--inh-caps=" + caps,
+        "--ambient-caps=" + caps,
+        "--bounding-set=" + caps,
+        PREFIX + ("collector" if role == "reconcile" else role),
+        *commands,
+    ]
+
+
+def provision(config, extension="/work/extension.nft", base=BASE):
+    prepare_accounts()
+    save(CONF / "agent-v1.json", config)
+    rules = Path("/etc/nftables.conf")
+    rules.write_text(base)
+    path = Path("/usr/share/lanrith/policy-v3.nft")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(extension, path)
+    run("nft", "-f", str(rules))
+    run("nft", "-f", str(path))
+    fingerprint = json.loads(run(PREFIX + "profile", "inspect"))["kernel_sha256"]
+    inputs = [
+        "--config",
+        str(CONF / "agent-v1.json"),
+        "--ruleset",
+        str(rules),
+        "--extension",
+        str(path),
+    ]
+    contract = json.loads(
+        run(
+            PREFIX + "profile",
+            "compile",
+            *inputs,
+            "--kernel-sha256",
+            fingerprint,
+            "--interface",
+            "lan0",
+            "--interface",
+            "lan1",
+        )
+    )
+    save(CONF / "profile-v1.json", contract)
+    require(
+        json.loads(
+            run(
+                PREFIX + "profile",
+                "verify",
+                *inputs,
+                "--profile",
+                str(CONF / "profile-v1.json"),
+            )
+        )
+        == contract,
+        "profile disagreement",
+    )
+    refresh()
+
+
+def initialize():
+    run(*args("helper", "initialize"))
+    run(*args("reconcile", "initialize", "--epoch", "1"))
+    run(PREFIX + "recover", "arm", "--owner-revision", OWNER)
+
+
+@contextmanager
+def daemon(role, action, ready=None):
+    process = subprocess.Popen(args(role, action))
+    try:
+        if ready:
+            end = time.monotonic() + 8
+            while not Path(ready).is_socket():
+                require(
+                    process.poll() is None and time.monotonic() < end,
+                    ("failed start", role),
+                )
+                time.sleep(0.02)
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+def exact(stream, size):
+    data = b""
+    while len(data) < size:
+        part = stream.recv(size - len(data))
+        require(part, "incomplete IPC frame")
+        data += part
+    return data
+
+
+def request(path, message, uid):
+    data = json.dumps(message, separators=(",", ":")).encode()
+    with socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(4)
+        try:
+            os.setegid(GROUP)
+            os.seteuid(uid)
+            stream.connect(str(path))
+        finally:
+            os.seteuid(0)
+            os.setegid(0)
+        stream.sendall(struct.pack("!4sI", b"LRP1", len(data)) + data)
+        stream.shutdown(socket.SHUT_WR)
+        magic, size = struct.unpack("!4sI", exact(stream, 8))
+        require(magic == b"LRP1" and 0 < size <= 2**21, "response framing")
+        return json.loads(exact(stream, size))
+
+
+def grant(
+    index=0, version=4, direction="from_device", service=None, peer=None, episode="e"
+):
+    sample = now()
+    return dict(
+        endpoint=dict(
+            address=endpoint(index, version),
+            location={
+                "network": dict(
+                    link=link(index), prefix=prefix(index, version), mac=mac(index)
+                )
+            },
+        ),
+        direction=direction,
+        episode=episode * 64,
+        peer=peer or {"network": LINKS[1 - index]},
+        service=service or {"udp": [{"from": 9000, "to": 9004}]},
+        expires_ms=sample["utc_ms"] + 60000,
+        expires_boot_ms=sample["boot_ms"] + 60000,
+    )
+
+
+def publish(generation, grants):
+    sample = refresh()
+    update = dict(
+        schema=1,
+        owner_revision=OWNER,
+        revision=dict(writer_epoch=1, generation=generation, topology_generation=1),
+        anchor=sample,
+        grants=grants,
+    )
+    result = request(SOCK, {"publish": update}, USERS["reconcile"])
+    require(
+        result.get("outcome") == "verified"
+        and result["revision"] == update["revision"],
+        ("unverified publication", generation, result, sample, now()),
+    )
+    return result
+
+
+def main():
+    with topology() as peers:
+        provision(dict(schema=1, mode="enforce", installation=site()))
+        initialize()
+        probe(peers, 0, 4, 9000, False)
+        with daemon("helper", "serve", SOCK):
+            publish(1, [grant()])
+            probe(peers, 0, 4, 9000, True)
+            probe(peers, 0, 4, 9002, False)
+            probe(peers, 1, 4, 9000, False)
+            remaining = grant(1, 4, "to_device", {"udp": [{"from": 9000, "to": 9000}]})
+            broad = grant()
+            publish(2, [remaining, broad])
+            probe(peers, 0, 4, 9000, True)
+            probe(peers, 0, 4, 9003, True)
+            publish(3, [remaining])
+            probe(peers, 0, 4, 9000, True)
+            probe(peers, 0, 4, 9003, False)
+            publish(4, [])
+            probe(peers, 0, 4, 9000, False)
+            publish(5, [remaining])
+            # UDP can establish a fresh exchange on the same tuple only in
+            # an independently permitted initiation direction.
+            probe(peers, 0, 4, 9000, True)
+            probe(peers, 0, 4, 9000, True, source=41000)
+            publish(6, [grant(0, 6)])
+            probe(peers, 0, 6, 9000, True)
+            probe(peers, 1, 6, 9000, False)
+            probe(peers, 0, 6, 9002, False)
+            tcp = {"tcp": [{"from": 9011, "to": 9011}]}
+            publish(7, [grant(1, 6, "to_device", tcp)])
+            probe(peers, 0, 6, 9011, True, 0.5)
+            probe(peers, 0, 6, 9010, True, 0.5)
+            publish(8, [])
+            probe(peers, 0, 6, 9011, False)
+            probe(peers, 0, 6, 9010, True, 0.5)
+            for i, version in enumerate([4, 6]):
+                service = {"icmp": [8]} if version == 4 else {"icmpv6": [128]}
+                publish(9 + i, [grant(0, version, service=service)])
+                require(
+                    ask(peers[0], "ping", version, endpoint(1, version)),
+                    ("echo", version),
+                )
+            publish(11, [])
+            probe(peers, 0, 6, 9000, False)
+    print("kernel checks passed", flush=True)
