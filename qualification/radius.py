@@ -528,6 +528,47 @@ def reply_observer():
             path.unlink()
 
 
+def check_selectors(policy):
+    """Only exact trusted attachments may trigger an upstream transaction."""
+    mac = "02ABCDEF0002"
+    identity = (
+        f'User-Name = "{mac}"\nUser-Password = "{mac}"\nCalling-Station-Id = "{mac}"\n'
+    )
+    for value in ["Guest", "02:00:00:00:00:01:Guest", "02-00-00-00-00-01:Guest"]:
+        answer = send(
+            policy,
+            identity
+            + f'Called-Station-Id = "{value}"\nNAS-Port-Type = Wireless-802.11\n',
+            wifi=True,
+        )
+        require(answer.startswith("Access-Accept"), "valid SSID refused")
+
+    upstream = UPSTREAM.with_suffix(".log")
+    before = upstream.read_text().count("Received Access-Request")
+    cursor = len(journal())
+    for fields in [
+        'Called-Station-Id = "ordinary-literal!:Guest"\n',
+        'Called-Station-Id = "02-00-00-00-00-XX:Guest"\n',
+        'Called-Station-Id = "02-00:00-00-00-01:Guest"\n',
+        'Called-Station-Id = "guest"\n',
+        'Called-Station-Id = "Guest"\nNAS-Port-Type = Ethernet\n',
+        'Called-Station-Id = "Guest"\nCalled-Station-Id = "Camera"\n',
+        'Called-Station-Id = "Guest"\nNAS-Port-Type = Wireless-802.11\nNAS-Port-Type = Ethernet\n',
+    ]:
+        answer = send(policy, identity + fields, wifi=True)
+        require(answer.startswith("Access-Reject"), ("ambiguous SSID accepted", fields))
+    login(policy, 2, 6, "Reject", extra="NAS-Port-Type = Wireless-802.11\n")
+    require(
+        upstream.read_text().count("Received Access-Request") == before
+        and len(journal()) == cursor,
+        "ambiguous attachment reached the provider",
+    )
+    print(
+        "T12 literal and BSSID-prefixed SSIDs, media and ambiguity checks passed",
+        flush=True,
+    )
+
+
 def main():
     policy = prepare()
     proof("port-a")
@@ -562,6 +603,7 @@ def main():
             login(policy, 5, None, "Accept", ssid="Camera")
             login(policy, 2, None, "Accept", 22, ssid="Guest")
             login(policy, 2, None, "Reject", ssid="Camera")
+            check_selectors(policy)
             prior = len(journal())
             login(policy, 1, None, "Reject")
             login(policy, 1, 5, "Reject", extra="NAS-Port = 6\n")
