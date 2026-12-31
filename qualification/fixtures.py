@@ -51,10 +51,43 @@ if __name__ == "__main__":
     args = parser.parse_args()
     radius(args.lanrith, args.output)
     from lanrith.compiler import render
+    from lanrith.build.assembly import _write_runtime_command
+    from lanrith.build.runtime_files import install_modules
+    from lanrith.compiler.policy import additive_units
     from lanrith.compiler.firewall.additive import extension
     from tests.support.policy.additive import site
 
+    normal = render.normalize(site())
+    installed = additive_units.render(
+        normal, "enforce", normal["identity"]["directories"]["directory"]
+    )
+    for name, contents in installed.items():
+        target = args.output / "installed" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(contents)
+    library = args.output / "installed/usr/lib/lanrith"
+    install_modules(
+        library / "lanrith",
+        (
+            "runtime/policy/facts.py",
+            "runtime/policy/leases.py",
+            "runtime/policy/paths.py",
+            "runtime/dhcp/kea_observer.py",
+        ),
+    )
+    _write_runtime_command(library / "policy-facts", "policy.facts", isolated=True)
+    dropin = "etc/systemd/system/kea-dhcp4-server.service.d/"
+    hardening = "30-lanrith-hardening.conf"
+    target = args.output / "installed" / dropin
+    target.mkdir(exist_ok=True, parents=True)
+    shutil.copyfile(
+        args.lanrith / "mkosi/base/mkosi.extra" / dropin / hardening, target / hardening
+    )
     for name, contents in render.render(site()).items():
+        if name.startswith((dropin, "etc/kea/kea-dhcp4.conf")):
+            target = args.output / "installed" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(contents)
         if (
             name.startswith(
                 (

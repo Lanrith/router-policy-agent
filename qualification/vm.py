@@ -26,6 +26,7 @@ SUITES = (
     "retirement",
     "protocols",
     "service",
+    "installed",
     "translation",
     "tunnel",
     "faults",
@@ -43,6 +44,18 @@ TOOLS = set(
         "nft",
         "nsenter",
         "sysctl",
+        "systemctl",
+        "systemd-sysusers",
+        "systemd-tmpfiles",
+        "systemd-tty-ask-password-agent",
+        "journalctl",
+        "systemd-cat",
+        "systemd-creds",
+        "systemd-id128",
+        "systemd-escape",
+        "chronyc",
+        "kea-dhcp4",
+        "kea-lfc",
         "modprobe",
         "kmod",
         "tayga",
@@ -95,6 +108,18 @@ FILES = {
     "sbin",
     "usr/lib64",
     "etc/passwd",
+    "etc/os-release",
+    "usr/lib/os-release",
+    "etc/login.defs",
+    "usr/lib/systemd/systemd",
+    "usr/lib/systemd/systemd-executor",
+    "usr/lib/systemd/systemd-journald",
+    "usr/lib/systemd/systemd-modules-load",
+    "usr/lib/systemd/systemd-shutdown",
+    "usr/lib/systemd/systemd-userdbd",
+    "usr/lib/systemd/system/nftables.service",
+    "usr/lib/systemd/system/kea-dhcp4-server.service",
+    "usr/lib/sysusers.d/75-router-policy.conf",
     "etc/group",
     "etc/nsswitch.conf",
     "etc/protocols",
@@ -162,6 +187,11 @@ def archive(target, entries):
 
 def selected(name):
     path = PurePosixPath(name)
+    if str(path.parent) == "usr/lib/systemd/system":
+        if path.suffix in (".target", ".slice") or path.name.startswith(
+            "systemd-journald"
+        ):
+            return True
     if name.startswith("usr/lib/modules/"):
         return "/kernel/" not in name or any(
             node in name
@@ -170,6 +200,7 @@ def selected(name):
                 "/kernel/crypto/",
                 "/kernel/drivers/net/",
                 "/kernel/lib/",
+                "/kernel/drivers/char/",
                 "/kernel/arch/x86/crypto/",
                 "/kernel/fs/mbcache",
             )
@@ -327,7 +358,7 @@ def execute(args):
                 "-initrd",
                 str(work / "initrd"),
                 "-append",
-                "console=ttyS0 rdinit=/init panic=1 loglevel=4 nokaslr",
+                "console=ttyS0 rdinit=/init panic=1 loglevel=4 nokaslr lanrith.policy_test=disposable",
             ],
             stdin=subprocess.DEVNULL,
             stdout=log,
