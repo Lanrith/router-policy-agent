@@ -112,6 +112,8 @@ fn evidence(
         .collect::<std::collections::BTreeMap<_, _>>();
     for (name, count) in [
         ("skew", replay.skew_count),
+        ("excess_sessions", replay.excess_sessions() as u64),
+        ("nas_resync_required", replay.resync_required() as u64),
         ("uncorrelated", replay.uncorrelated_count),
     ] {
         if count > 0 {
@@ -196,7 +198,7 @@ async fn follow(
     let restart = clock::trusted(profile)?;
     let budget = Duration::from_millis(site.timing.withdrawal_ms.min(5_000));
     let ack = notify(server, Update::Resume {}, budget).await?;
-    let mut journal = Journal::open(Path::new(JOURNAL), restart.utc_ms, ack.checkpoint)?;
+    let mut journal = Journal::open(Path::new(JOURNAL), restart.utc_ms, ack.checkpoint, profile)?;
     let mut episodes = Episodes::default();
     let mut sent = None;
     loop {

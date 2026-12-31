@@ -267,7 +267,18 @@ impl Owner {
         let report = &self.health.report;
         let reason = if limited {
             "unsupported_path"
-        } else if report.overflow {
+        } else if self
+            .engine
+            .batch()
+            .is_some_and(|batch| batch.issues.contains_key("nas_resync_required"))
+        {
+            "nas_resync_required"
+        } else if report.overflow
+            || self
+                .engine
+                .batch()
+                .is_some_and(|batch| batch.issues.contains_key("excess_sessions"))
+        {
             "capacity"
         } else if report.invalid_groups > 0 {
             "invalid_groups"

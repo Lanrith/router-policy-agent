@@ -243,10 +243,12 @@ impl Journal {
         path: &Path,
         restart_ms: u64,
         previous: Option<Checkpoint>,
+        profile: policy::timing::Profile,
     ) -> Result<Self, JournalError> {
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .map_err(|_| JournalError::Origin)?;
-        let journal = Self::at(path, boot.trim(), 0, restart_ms, previous)?;
+        let mut journal = Self::at(path, boot.trim(), 0, restart_ms, previous)?;
+        journal.replay.occupancy.lifetime_ms = profile.timing().lifetime_ms;
         // Independent service-account registry check. The numeric UID alone
         // in an otherwise well-formed origin is not a service credential.
         if journal.origin.records_gid == journal.origin.evidence_gid

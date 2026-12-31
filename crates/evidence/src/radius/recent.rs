@@ -63,6 +63,9 @@ impl Replay {
                 let id = &entry.admission.id;
                 if entry.admission.accepted {
                     entry.retired = !self.valid || !self.admissions.contains_key(id);
+                    if self.occupancy.excess.contains(id) {
+                        entry.issues.insert(Issue::Capacity);
+                    }
                     if let Some(session) = self.sessions.get(id) {
                         entry.accounting_ms = Some(session.observed.observed_ms);
                         entry.observed_vlan = session.vlan;

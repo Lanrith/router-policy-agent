@@ -2,7 +2,7 @@
 //! service's random nonce. Store the complement of live issuance positions.
 //! A new frame either opens one position or closes it immediately. There can
 //! never be more closed runs than concurrent admissions plus one.
-use super::{MAX_EVENTS, MAX_SESSIONS};
+use super::{MAX_EVENTS, capacity::MAX_TRACKED};
 use crate::identifier;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -31,7 +31,7 @@ pub struct Retirements {
 
 impl Retirements {
     pub fn valid(&self, cursor: u64) -> bool {
-        self.closed.len() <= MAX_SESSIONS + 1
+        self.closed.len() <= MAX_TRACKED + 1
             && self.opaque.len() <= MAX_EVENTS
             && self
                 .opaque

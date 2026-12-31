@@ -1,5 +1,6 @@
 //! Replay the local admission and accounting stream. Only Journal authenticates
 //! provenance in service operation. Replay itself has no I/O or ambient clock.
+mod capacity;
 mod journal;
 mod recent;
 mod retirement;
@@ -203,6 +204,7 @@ struct Decision {
     nas: String,
     epoch: String,
     at_ms: u64,
+    until_ms: u64,
     login: Admission,
 }
 
@@ -220,6 +222,7 @@ pub struct Replay {
     epochs: BTreeMap<String, u64>,
     down: BTreeSet<String>,
     admissions: BTreeMap<String, Decision>,
+    occupancy: capacity::Occupancy,
     sessions: BTreeMap<String, Session>,
     pub skew_count: u64,
     pub uncorrelated_count: u64,
@@ -252,6 +255,7 @@ impl Replay {
             epochs: BTreeMap::new(),
             down: BTreeSet::new(),
             admissions: BTreeMap::new(),
+            occupancy: capacity::Occupancy::default(),
             sessions: BTreeMap::new(),
             skew_count: 0,
             uncorrelated_count: 0,
@@ -285,6 +289,7 @@ impl Replay {
     pub(crate) fn observed_sessions(&self) -> impl Iterator<Item = &Session> {
         self.sessions.values().filter(|session| {
             self.valid
+                && !self.occupancy.excess.contains(&session.admission.id)
                 && session.coherent
                 && session.receipt_ms >= self.restart_ms
                 && session.observed.observed_ms >= self.restart_ms
@@ -382,6 +387,7 @@ impl Replay {
             }
             Event::NasOn | Event::NasOff => {
                 self.retire_matching(|decision| decision.nas == *nas);
+                self.occupancy.change_epoch(nas);
                 self.epochs.insert(nas.clone(), frame.cursor);
                 if frame.event == Event::NasOff {
                     self.down.insert(nas.clone());
@@ -417,7 +423,9 @@ impl Replay {
 
     fn retire(&mut self, id: &str) {
         self.sessions.remove(id);
-        self.admissions.remove(id);
+        if let Some(decision) = self.admissions.remove(id) {
+            self.occupancy.forget(decision);
+        }
         self.checkpoint.retired.insert(id);
     }
 
@@ -451,32 +459,31 @@ impl Replay {
             };
         }
         let nas = &frame.nas_id;
-        self.retire_matching(|old| {
-            old.nas == *nas
-                && old.login.mac == login.mac
-                && old.login.attachment == login.attachment
-        });
+        self.replace_attachment(nas, login);
         if self.down.contains(nas) || frame.received_ms > now.utc_ms {
             self.retire(&login.id);
             return Ok(Outcome::Ineligible);
         }
-        if self.admissions.len() >= MAX_SESSIONS {
-            return Err(Error::Capacity);
+        if !self.reserve(nas, login, frame.received_ms) {
+            return Ok(Outcome::Ineligible);
         }
         let epoch = format!(
             "{}-{}",
             self.checkpoint.epoch,
             self.epochs.get(nas).unwrap_or(&0)
         );
-        self.admissions.insert(
-            login.id.clone(),
-            Decision {
-                nas: nas.clone(),
-                epoch,
-                at_ms: frame.received_ms,
-                login: login.clone(),
-            },
-        );
+        let limit = login
+            .session_limit_s
+            .map(|s| frame.received_ms.saturating_add(u64::from(s) * 1000));
+        let decision = Decision {
+            nas: nas.clone(),
+            epoch,
+            at_ms: frame.received_ms,
+            until_ms: self.occupancy.end(frame.received_ms, limit),
+            login: login.clone(),
+        };
+        self.occupancy.index(&decision);
+        self.admissions.insert(login.id.clone(), decision);
         Ok(if login.source == Some(Source::Upstream) {
             Outcome::Observed
         } else {
@@ -494,6 +501,9 @@ impl Replay {
             return Err(Error::Malformed);
         }
         let id = &report.admission_id;
+        if matches!(frame.event, Event::Start(_)) && frame.received_ms <= now.utc_ms {
+            self.reclaim(frame.received_ms);
+        }
         let Some(decision) = self.admissions.get(id) else {
             return Ok(Outcome::Uncorrelated);
         };
@@ -576,6 +586,7 @@ impl Replay {
             session.receipt_ms = frame.received_ms;
             session.coherent = true;
         } else {
+            let over_limit = self.sessions.len() - self.occupancy.excess.len() >= MAX_SESSIONS;
             self.sessions.insert(
                 id.clone(),
                 Session {
@@ -595,7 +606,16 @@ impl Replay {
                     coherent: true,
                 },
             );
+            if over_limit {
+                self.occupancy.excess.insert(id.clone());
+            }
         }
-        Ok(Outcome::Observed)
+        let decision = self.admissions.get_mut(id).ok_or(Error::Conflict)?;
+        self.occupancy.refresh(decision, at_ms, limit);
+        Ok(if self.occupancy.excess.contains(id) {
+            Outcome::Ineligible
+        } else {
+            Outcome::Observed
+        })
     }
 }

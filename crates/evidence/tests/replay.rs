@@ -702,3 +702,133 @@ fn t04_local_retirement_stays_bounded_beyond_the_dedup_window() {
     assert_eq!(stream.apply(&replayed, now(1)), Err(Error::Malformed));
     assert!(stream.checkpoint().is_err());
 }
+
+fn unique_login(cursor: u64) -> Admission {
+    let mut entry = login(&format!("{cursor:016x}{cursor:032x}"), Source::Upstream);
+    entry.mac = format!("02:01:00:00:{:02x}:{:02x}", cursor / 256, cursor % 256)
+        .parse()
+        .unwrap();
+    entry.device_key = format!("other-{cursor}");
+    entry
+}
+
+fn start_unique(stream: &mut Replay, cursor: u64, at: u64) {
+    let entry = unique_login(cursor);
+    let mut start = report(&entry.id, at, 0);
+    start.mac = entry.mac;
+    stream
+        .apply(&frame(cursor, at, Event::Admission(entry)), now(at))
+        .unwrap();
+    assert_eq!(
+        stream.apply(&frame(cursor + 1, at, Event::Start(start)), now(at)),
+        Ok(Outcome::Observed)
+    );
+}
+
+#[test]
+fn t11_overflow_retains_negative_evidence_and_never_blocks_a_following_stop() {
+    let mut stream = replay(0);
+    admitted(&mut stream, 1, "a", 100);
+    for i in 1..MAX_SESSIONS as u64 {
+        start_unique(&mut stream, i * 2 + 1, 100);
+    }
+    let input = facts(&topology());
+    assert_eq!(stream.sessions().count(), MAX_SESSIONS);
+    assert_eq!(verified(&input, &stream).bindings.len(), 3);
+    let next = 2 * MAX_SESSIONS as u64 + 1;
+    let duplicate = format!("{next:016x}{next:032x}");
+    // The 4097th session cannot grant, but its authenticated MAC claim
+    // still prevents the previously observed owner from qualifying.
+    for mut e in [
+        frame(
+            next,
+            102,
+            Event::Admission(login(&duplicate, Source::Upstream)),
+        ),
+        frame(next + 1, 102, Event::Start(report(&duplicate, 102, 0))),
+    ] {
+        e.nas_id = "east".into();
+        stream.apply(&e, now(102)).unwrap();
+    }
+    assert_eq!(stream.excess_sessions(), 1);
+    assert!(stream.recent().entries[0].issues.contains(&Issue::Capacity));
+    assert!(verified(&input, &stream).bindings.is_empty());
+    assert_eq!(stream.sessions().count(), MAX_SESSIONS);
+    let previous = stream.checkpoint().unwrap().clone();
+    let stopped = unique_login(3);
+    assert_eq!(
+        stream.apply(&frame(next + 2, 103, stop(&stopped.id)), now(103)),
+        Ok(Outcome::Withdrawn)
+    );
+    assert_eq!(stream.sessions().count(), MAX_SESSIONS - 1);
+    assert!(!stream.sessions().any(|s| s.admission.id == duplicate));
+    let mut done = frame(next + 3, 104, stop(&duplicate));
+    done.nas_id = "east".into();
+    assert_eq!(stream.apply(&done, now(104)), Ok(Outcome::Withdrawn));
+    assert_eq!(stream.excess_sessions(), 0);
+    assert_eq!(verified(&input, &stream).bindings.len(), 3);
+    start_unique(&mut stream, next + 4, 105);
+    assert_eq!(stream.sessions().count(), MAX_SESSIONS);
+    let check = stream.checkpoint().unwrap();
+    assert!(check.retired.contains(&duplicate) && check.retired.contains(&stopped.id));
+    assert!(previous.retired.is_subset(&check.retired));
+    assert!(check.retired.valid(check.cursor));
+}
+
+#[test]
+fn t11_unstarted_receipts_expire_under_pressure_without_dropping_live_sessions() {
+    let mut stream = replay(0);
+    admitted(&mut stream, 1, "a", 100);
+    let max = MAX_SESSIONS as u64;
+    for cursor in 3..=max + 2 {
+        let entry = unique_login(cursor);
+        stream
+            .apply(&frame(cursor, 100, Event::Admission(entry)), now(100))
+            .unwrap();
+    }
+    let current = frame(max + 3, 160, Event::Interim(report("a", 160, 60)));
+    assert_eq!(stream.apply(&current, now(160)), Ok(Outcome::Observed));
+    start_unique(&mut stream, max + 4, 190);
+    let check = stream.checkpoint().unwrap();
+    assert!(check.retired.contains(&unique_login(max + 2).id));
+    assert!(!check.retired.contains("a"));
+    assert_eq!(stream.sessions().count(), 2);
+    assert_eq!(stream.resync_required(), 0);
+}
+
+#[test]
+fn t11_exhausted_negative_reserve_requires_authenticated_resynchronization() {
+    let mut stream = replay(0);
+    admitted(&mut stream, 1, "a", 100);
+    let last = 2 * MAX_SESSIONS as u64 + 2;
+    for cursor in 3..=last {
+        stream
+            .apply(
+                &frame(cursor, 100, Event::Admission(unique_login(cursor))),
+                now(100),
+            )
+            .unwrap();
+    }
+    assert_eq!(stream.resync_required(), 1);
+    assert_eq!(stream.sessions().count(), 0);
+    assert_eq!(
+        stream.apply(&frame(last + 1, 101, stop("a")), now(101)),
+        Ok(Outcome::Uncorrelated)
+    );
+    assert_eq!(
+        stream.apply(
+            &frame(last + 2, 101, Event::Admission(unique_login(last + 2))),
+            now(101)
+        ),
+        Ok(Outcome::Ineligible)
+    );
+    stream
+        .apply(&frame(last + 3, 102, Event::NasOn), now(102))
+        .unwrap();
+    assert_eq!(stream.resync_required(), 0);
+    start_unique(&mut stream, last + 4, 103);
+    assert_eq!(stream.sessions().count(), 1);
+    let check = stream.checkpoint().unwrap();
+    assert!(check.retired.contains("a") && check.retired.contains(&unique_login(last + 2).id));
+    assert!(check.retired.valid(check.cursor));
+}

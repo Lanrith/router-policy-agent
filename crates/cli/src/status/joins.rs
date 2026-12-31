@@ -41,6 +41,8 @@ fn explain(
         "retired"
     } else if login.source != Some(Source::Upstream) {
         "admission_only"
+    } else if row.issues.contains(&evidence::binding::Issue::Capacity) {
+        "capacity"
     } else if !current {
         "evidence_unavailable"
     } else if row.accounting_ms.is_none() {
