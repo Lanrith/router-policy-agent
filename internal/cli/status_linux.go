@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/lanrith/router-policy-agent/internal/ipc"
@@ -21,6 +24,10 @@ import (
 // are 0 for a valid report (including unhealthy/unverified state), 1 for failure
 // and 2 for invalid arguments. It is not a firewall health acceptance gate.
 func RunStatus(ctx context.Context, args []string, streams CheckIO) int {
+	switch filepath.Base(os.Args[0]) {
+	case "policy-status", "router-policy-operator-status":
+		return operatorStatus(ctx, args, streams, ipc.ReadStatus, isPolicyOperator)
+	}
 	return runStatus(
 		ctx,
 		args,
@@ -123,4 +130,57 @@ func statusDiagnostic(writer io.Writer, message string, code int) int {
 		return 1
 	}
 	return code
+}
+
+func isPolicyOperator() bool {
+	account, err := user.Lookup("router-policy-operator")
+	return err == nil && account.Uid == strconv.Itoa(os.Geteuid())
+}
+
+// operatorStatus is the appliance interface. Its socket and peer are image policy.
+func operatorStatus(ctx context.Context, args []string, streams CheckIO, read readStatusFunc, allowed func() bool) int {
+	flags := flag.NewFlagSet("policy-status", flag.ContinueOnError)
+	flags.SetOutput(streams.Err)
+	wait := flags.Int("wait", 0, "seconds to wait for enforcement readiness (0 to 120)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 || *wait < 0 || *wait > 120 {
+		return statusDiagnostic(streams.Err, "invalid wait interval", 2)
+	}
+	if !allowed() {
+		return statusDiagnostic(streams.Err, "use the policy operator account", 1)
+	}
+	if *wait > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(*wait)*time.Second)
+		defer cancel()
+	}
+	for ctx.Err() == nil {
+		report, err := read(ctx, ipc.ClientOptions{Socket: "/run/router-policy-ipc/status.sock", ServerUID: 0, Timeout: 5 * time.Second})
+		if err == nil && ipc.ValidateReport(report) == nil {
+			age := report.DirectoryAgeMS
+			ready := report.Mode == "enforce" && report.HelperState == "ready" && report.FloorState == "matches_pinned_contract" && report.LastFailure == "" && age != nil && *age >= 0 && *age < 90000
+			if ready || *wait == 0 {
+				if err := json.NewEncoder(streams.Out).Encode(report); err != nil {
+					return statusDiagnostic(streams.Err, "output failed", 1)
+				}
+				if ready {
+					return 0
+				}
+				return 1
+			}
+		}
+		if *wait == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	return statusDiagnostic(streams.Err, "policy enforcement unavailable", 1)
 }

@@ -152,3 +152,29 @@ func TestRunStatusCancellationAndOutputFailure(t *testing.T) {
 		t.Fatal("actual client ignored unavailable socket")
 	}
 }
+
+func TestOperatorStatus(t *testing.T) {
+	for _, test := range []struct {
+		age     int64
+		allowed bool
+		code    int
+	}{{89999, true, 0}, {90000, true, 1}, {0, false, 1}} {
+		var out, diag bytes.Buffer
+		read := func(_ context.Context, opts ipc.ClientOptions) (ipc.Report, error) {
+			if !test.allowed || opts.Socket != "/run/router-policy-ipc/status.sock" || opts.ServerUID != 0 || opts.Timeout != 5*time.Second {
+				t.Fatal("unexpected query")
+			}
+			r := statusFixture()
+			r.FloorState = "matches_pinned_contract"
+			r.DirectoryAgeMS = &test.age
+			count, seq := 0, uint64(1)
+			r.KernelTupleCount = &count
+			r.WriterSequence = &seq
+			return r, nil
+		}
+		code := operatorStatus(t.Context(), []string{"--wait", "0"}, CheckIO{Out: &out, Err: &diag}, read, func() bool { return test.allowed })
+		if code != test.code || (out.Len() > 0) != test.allowed {
+			t.Errorf("age %d allowed %t: exit %d diagnostics %s", test.age, test.allowed, code, diag.String())
+		}
+	}
+}

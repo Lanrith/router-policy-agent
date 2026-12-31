@@ -60,6 +60,8 @@ def main():
                         '-X github.com/lanrith/router-policy-agent/internal/cli.Version='+args.version,
                         '-o', str(binary), './cmd/'+command, env={**os.environ, 'CGO_ENABLED': '0'})
                     binary.chmod(0o755)
+                    if command == 'router-policy-status':
+                        (binary.parent/'router-policy-operator-status').symlink_to(command)
                     run('go', 'run', 'golang.org/x/vuln/cmd/govulncheck@v1.9.0', '-mode=binary', str(binary), stdout=stream)
                     observed = run(str(binary), '-version', capture_output=True, text=True).stdout.strip()
                     if observed != args.version:
