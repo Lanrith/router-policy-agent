@@ -85,10 +85,17 @@ pub(super) fn enrich(config: &Config, view: &mut Value) {
         _ => return,
     };
     let Ok(seal) = helper::contract(site) else {
+        view["flow_ledger_error"] = json!("owner_contract");
         return;
     };
-    let Ok(ledger) = observation::observe(&seal, revision) else {
-        return;
+    let ledger = match observation::observe(&seal, revision) {
+        Ok(sample) => sample,
+        Err(error) => {
+            // Expose only a bounded category. A raced inspection remains
+            // unknown and must never be interpreted as an empty ledger.
+            view["flow_ledger_error"] = json!(error.to_string());
+            return;
+        }
     };
     view["orphaned_flows"] = ledger.orphaned.into();
     view["flow_ledger"] = json!(ledger);

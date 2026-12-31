@@ -229,7 +229,7 @@ impl Role {
     }
 }
 
-pub fn check_objects() -> Result<()> {
+pub(super) fn check_objects(rows: &[wire::Answer]) -> Result<()> {
     let expected: BTreeMap<_, _> = [Bank::A, Bank::B]
         .into_iter()
         .flat_map(|bank| {
@@ -246,7 +246,7 @@ pub fn check_objects() -> Result<()> {
         })
         .collect();
     let mut seen = BTreeSet::new();
-    for row in wire::read(Read::Sets, 0, Attributes::default())? {
+    for row in rows {
         let data = &row.body;
         let name = (
             row.family,

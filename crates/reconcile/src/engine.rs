@@ -67,6 +67,20 @@ pub struct Proposal {
 }
 
 impl Proposal {
+    /// True only when the installed, earlier deadlines are conservative
+    /// for the exact same set of contributions. No authorization changes
+    /// until a subsequent publication succeeds.
+    pub fn can_defer_extension(&self, previous: &[Contribution]) -> bool {
+        self.replacements.is_empty()
+            && self.desired.len() == previous.len()
+            && self.desired.iter().zip(previous).all(|(next, prior)| {
+                next.device == prior.device
+                    && next.provenance == prior.provenance
+                    && next.rule == prior.rule
+                    && next.deadline.earlier(prior.deadline) == prior.deadline
+            })
+    }
+
     pub fn surviving(&self) -> impl Iterator<Item = &Contribution> {
         self.desired.iter().filter(|grant| {
             if self.replacements.is_empty() {

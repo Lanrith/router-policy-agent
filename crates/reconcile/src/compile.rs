@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct Report {
     pub groups: usize,
     pub invalid_groups: usize,

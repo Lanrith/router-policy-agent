@@ -47,10 +47,15 @@ fn rule(output: &mut Vec<u8>, data: &[u8]) -> Result<()> {
 /// foreign hooks that can alter an earlier or later ordering assumption.
 pub fn fingerprint() -> Result<(u32, String)> {
     let before = generation()?;
-    check_objects()?;
     let mut out = Vec::new();
     for kind in [Read::Tables, Read::Chains, Read::Sets, Read::Rules] {
-        for answer in wire::read(kind, 0, Attributes::default())? {
+        let rows = wire::read(kind, 0, Attributes::default())?;
+        // Validate exactly the layout being sealed. Avoid another full
+        // set dump and its independent allocation and race window.
+        if matches!(kind, Read::Sets) {
+            check_objects(&rows)?;
+        }
+        for answer in rows {
             let body = &answer.body;
             out.extend([kind as u8, answer.family]);
             for (field, data) in wire::fields(body)? {

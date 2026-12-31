@@ -91,6 +91,15 @@ Credentials in the guest tests are generated for disposable fixtures only.
    A contributor with no time left to stage cannot prevent independent
    grants from renewing.
 
+6. Check connection capacity before admitting the image. The example
+   owner uses one limit of 8,192 new dynamic connections across both
+   banks and families. The writer requires a tracking capacity of at
+   least 16,384 so at least 8,192 slots remain outside that limit.
+   Budget for existing ordinary demand, transient allocations and any
+   extra translation legs in the model measurements. A higher ordinary
+   reserve can be required by a particular workload. Keep enforcement
+   off if the measurements do not substantiate it.
+
 A complete schema 3 group uses one UTF-8 policy value. Duplicate JSON keys,
 invalid rules and ambiguous fields invalidate the group. Use network, host,
 cidr or internet for exactly one peer selector. A reason explains a rule
@@ -259,6 +268,24 @@ management path to the guest.
   whichever is shorter, before replacing the receipt even if the helper
   has frozen. The kernel guard remains on its original cutoff.
 
+The reconciler can skip a redundant publication early in a verified
+window. The journal, topology, issues, contributions and rule revisions
+must agree, with no replacements. The installed deadlines stay in force
+even when observations would allow a longer lifetime. A shorter UTC or
+elapsed deadline, a changed permission or a new directory read always
+triggers reconciliation. This optimization cannot extend the guard.
+
+An exact TCP or UDP service can share a classification of a complete
+routed peer prefix. A classification alone cannot authorize a packet.
+Both links, direction, device, protocol and service remain part of each
+permission key. The recheck also requires the flow token. A partial
+range or a translation handoff uses the interval maps. Permission
+lifetimes remain independent even for devices sharing a prefix. The
+writer can defer an optional extension on the inactive bank only if
+the existing element covers the next guard and the reserve period,
+and still expires within the new deadline. It never defers a removal
+or an earlier cutoff. Both staged and active contents undergo readback.
+
 The owner enables router-policy-start.timer separately from network boot.
 The service manager creates runtime directories. For the first enforce
 boot only, use the following sequence on **new, empty lab state** as root.
@@ -314,14 +341,24 @@ router-policy-status explain "$ONE_CASE"
   A slow publication or withdrawal explicitly reports pending and
   unverified. The CLI retries a pending detail request within the same
   750 ms budget and preserves the cursor. Retry the command if it still
-  reports writer_pending. Investigate
+  reports writer_pending. The separate diagnostic listener requests an
+  eight-connection backlog and keeps one pending query in memory. If it
+  is busy, allow older requests to drain before retrying. Investigate
   unresolved outcomes immediately. Measure packet delivery separately.
 * Compare desired, submitted, acknowledged and inspected revisions.
   Inspect the remaining lease independently of evidence expiry. Check
   canaries, orphaned flows, update and withdrawal durations, resource use,
   queue depth and failure counts. When observations are unknown, repeat
   independent control probes and inspect the actual ruleset. Do not treat
-  a missing value as zero. Keep normal logs limited to reason codes and counts.
+  a missing value as zero. A failed ledger inspection can report
+  `flow_ledger_error` with a reason code, including `writer_generation`
+  when publication overlaps the observation. Keep normal logs limited
+  to reason codes and counts.
+* Check `connection_tracking` for a current aggregate count, capacity,
+  free slots, dynamic ceiling and reserve. A supported capacity means
+  the configured limit fits. It makes no claim about workload headroom,
+  current permission matches or the ownership of individual records.
+  The ledger and the system tracking table have different lifetimes.
 * Use admissions to distinguish upstream, local, cached and rejected
   requests, expected and verified attachment, and eligibility. Use grants
   for each surviving rule and episode. Check the recent audit for errors.

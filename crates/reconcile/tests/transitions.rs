@@ -596,3 +596,49 @@ fn t05_short_address_lease_preserves_a_different_address() {
     assert_eq!(plan.desired.len(), 1);
     assert_eq!(plan.desired[0].device, device());
 }
+
+#[test]
+fn t05_only_identical_contributors_with_no_earlier_cutoff_can_wait() {
+    let mut owner = engine(12);
+    let mut next = prepared(&mut owner, 1, vec![valid()]);
+    assert_eq!(next.desired.len(), 1);
+    let profile = Timing::default().validate(60_000).unwrap();
+    let now = at(100);
+    next.desired[0].deadline = profile.guard(now);
+    let prior = next.desired.clone();
+    assert!(next.can_defer_extension(&prior));
+    next.desired[0].deadline = profile.guard(at(200));
+    assert!(next.can_defer_extension(&prior));
+    for earlier in [
+        Clock {
+            utc_ms: now.utc_ms - 1,
+            boot_ms: now.boot_ms + 1,
+        },
+        Clock {
+            boot_ms: now.boot_ms - 1,
+            ..now
+        },
+        at(99),
+    ] {
+        next.desired[0].deadline = profile.guard(earlier);
+        assert!(!next.can_defer_extension(&prior));
+    }
+
+    next.desired = prior.clone();
+    assert!(!next.can_defer_extension(&[]));
+    next.replacements.insert("previous episode".into());
+    assert!(!next.can_defer_extension(&prior));
+    next.replacements.clear();
+    next.desired[0].provenance.group_id = "another group".into();
+    assert!(!next.can_defer_extension(&prior));
+    next.desired = prior.clone();
+    next.desired[0].device.address = "10.20.0.43".parse().unwrap();
+    assert!(!next.can_defer_extension(&prior));
+    next.desired = prior.clone();
+    let other = group("a", vec![rule("443", json!({"network":"devices"}))]);
+    let changed = prepared(&mut engine(12), 2, vec![other]);
+    next.desired[0].rule = changed.desired[0].rule.clone();
+    assert!(!next.can_defer_extension(&prior));
+    next.desired.clear();
+    assert!(!next.can_defer_extension(&prior));
+}

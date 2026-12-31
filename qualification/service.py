@@ -370,10 +370,21 @@ def verify_ledger(peers, retired):
         },
     )
     end = time.monotonic() + 3
+    failures = {}
     while time.monotonic() < end:
         k.refresh()
         facts()
         view = json.loads(run(k.PREFIX + "status", "health"))
+        category = view.get("flow_ledger_error", "unavailable")
+        if category not in (
+            "writer_generation",
+            "writer_contract",
+            "writer_readback",
+            "writer_inspection_timeout",
+            "owner_contract",
+        ):
+            category = "other"
+        failures[category] = failures.get(category, 0) + 1
         if view["orphaned_flows"] != "unknown":
             require(view["canaries"]["state"] == "pass", "independent control")
             tracking = view["connection_tracking"]
@@ -392,7 +403,8 @@ def verify_ledger(peers, retired):
             )
             return
         time.sleep(0.04)
-    raise AssertionError(("missing flow accounting", view["installation"]))
+    print(json.dumps({"missing_ledger": failures}), flush=True)
+    raise AssertionError("missing flow accounting")
 
 
 def paused_writer(writer):

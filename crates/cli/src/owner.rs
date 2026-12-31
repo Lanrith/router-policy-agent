@@ -312,9 +312,27 @@ impl Owner {
         Ok(())
     }
 
-    async fn refresh(&mut self) -> Result<()> {
+    async fn refresh(&mut self, unchanged_source: bool) -> Result<()> {
         let now = self.now()?;
         let plan = self.engine.prepare(now)?;
+        // A fresh poll can prove exactly the same permissions. Avoid a
+        // redundant bank switch only early in an already verified window.
+        // No new positive state, confirmation, deadline or revision is
+        // published. Every new directory read and journal position still
+        // goes to the writer, as does a shorter UTC or elapsed cutoff.
+        // A later cutoff stays at its old value until actually published.
+        if unchanged_source
+            && self.mode == Mode::Enforce
+            && self.health.reason == "verified"
+            && self.health.report == plan.report
+            && plan.can_defer_extension(self.engine.current())
+            && let Some(last) = &self.health.inspection
+            && last.revision == self.health.inspected
+            && last.revision == self.health.desired
+            && early_renewal(last, &plan, &self.engine, self.profile, clock::sample())
+        {
+            return Ok(());
+        }
         self.publish(plan).await
     }
 
@@ -369,6 +387,11 @@ impl Owner {
                     .is_some_and(|j| j.epoch == batch.checkpoint.epoch);
                 let valid = recent.valid(batch.checkpoint.cursor);
                 let anchor = batch.anchor;
+                let unchanged_source = self.engine.batch().is_some_and(|last| {
+                    last.checkpoint == batch.checkpoint
+                        && last.issues == batch.issues
+                        && last.topology_generation == batch.topology_generation
+                });
                 match self
                     .now()
                     .and_then(|now| self.engine.collect(*batch, now).map_err(Into::into))
@@ -382,7 +405,7 @@ impl Owner {
                         }
                         // collect has committed the cursor even when we are
                         // still waiting for the first directory snapshot.
-                        match self.refresh().await {
+                        match self.refresh(unchanged_source).await {
                             Ok(()) => ack.accepted = true,
                             Err(error) => {
                                 ack.accepted = !matches!(
@@ -419,7 +442,7 @@ impl Owner {
                 self.health.last_directory_ms = Some(started);
                 self.health.directory_started_ms = Some(collected);
                 self.health.directory_completed_ms = Some(completed);
-                if let Err(error) = self.refresh().await {
+                if let Err(error) = self.refresh(false).await {
                     self.failed(error).await
                 }
                 ipc::Receipt {
@@ -438,6 +461,35 @@ impl Owner {
             }
         }
     }
+}
+
+fn early_renewal(
+    last: &Readback,
+    plan: &Proposal,
+    engine: &Engine,
+    profile: Profile,
+    now: Clock,
+) -> bool {
+    let earliest = engine
+        .current()
+        .iter()
+        .map(|entry| entry.deadline.remaining(now))
+        .fold(plan.guard.remaining(now), u64::min);
+    spare_window(last, earliest, profile, now)
+}
+
+fn spare_window(last: &Readback, earliest: u64, profile: Profile, now: Clock) -> bool {
+    let t = profile.timing();
+    let Some(age) = now.utc_ms.checked_sub(last.inspected_ms) else {
+        return false;
+    };
+    let reserve = t.withdrawal_ms / 2 + t.clock_error_ms + 2 * t.timer_error_ms;
+    last.outcome == Outcome::Verified
+        && last.revision.is_some()
+        && last.unsupported == 0
+        && age < (t.withdrawal_ms / 4).min(500)
+        && last.remaining_ms.saturating_sub(age) > reserve
+        && earliest > reserve
 }
 
 pub(crate) async fn serve() -> Result<()> {
@@ -559,4 +611,44 @@ pub(crate) async fn serve() -> Result<()> {
             }
         }
     }
+}
+
+#[test]
+fn t05_identical_polls_never_move_a_guard_or_a_contributor_cutoff() {
+    use policy::timing::Timing;
+    use reconcile::engine::Revision;
+    let timing = Timing::default();
+    let profile = timing.validate(60_000).unwrap();
+    let now = Clock {
+        utc_ms: 10_000,
+        boot_ms: 1_000,
+    };
+    let reserve = timing.withdrawal_ms / 2 + timing.clock_error_ms + 2 * timing.timer_error_ms;
+    let mut last = Readback {
+        outcome: Outcome::Verified,
+        inspected_ms: now.utc_ms - 499,
+        remaining_ms: reserve + 500,
+        revision: Some(Revision {
+            writer_epoch: 1,
+            generation: 1,
+            topology_generation: 1,
+        }),
+        entries: 1,
+        unsupported: 0,
+    };
+    assert!(spare_window(&last, reserve + 1, profile, now));
+    assert!(!spare_window(&last, reserve, profile, now));
+    last.remaining_ms -= 1;
+    assert!(!spare_window(&last, reserve + 1, profile, now));
+    last.remaining_ms = 1900;
+    for inspected in [now.utc_ms + 1, now.utc_ms - 500] {
+        last.inspected_ms = inspected;
+        assert!(!spare_window(&last, reserve + 1, profile, now));
+    }
+    last.inspected_ms = now.utc_ms;
+    last.unsupported = 1;
+    assert!(!spare_window(&last, reserve + 1, profile, now));
+    last.unsupported = 0;
+    last.outcome = Outcome::Superseded;
+    assert!(!spare_window(&last, reserve + 1, profile, now));
 }

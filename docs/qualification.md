@@ -41,8 +41,12 @@ seed, input, lockfile and compiler version.
 `make integration` exercises the typed Netlink writer in fresh network
 namespaces. The second run uses the paired compiler's actual object layout.
 `make capacity` measures component work and kernel publication, including
-the example maximum and overflow. Record contention, memory and latencies.
-The numbers describe that host only. An unrelated packet loss or missed
+the example maximum and overflow. It runs fourteen updates in each of
+two fresh namespaces. The second run pins the test and a bounded competitor
+to one logical CPU. Both runs include a maximum snapshot change, a
+withdrawal down to one survivor after a 125 ms delay and a final empty
+update. Preserve the wall duration of every update and the competitor's
+CPU time. The numbers describe that host only. An unrelated packet loss or missed
 withdrawal still fails the target workload.
 
 ## Boot the exact package payloads
@@ -88,6 +92,28 @@ with the same exported platform and base inputs. For an exact package
 subset use the paired script with repeated `--suite` arguments. A subset
 retains partial status. Review the [paired workflow](../.github/workflows/paired-vm.yml)
 before admitting any automated result.
+
+Long runs can use separate fresh output directories and repeated
+`--suite` selections. Keep a complete partition of the required suites.
+To recheck those selections and a separate provider run, use the same
+agent and Lanrith worktrees, base digest and packages.
+
+~~~sh
+python3 "$LANRITH/scripts/qualify/policy_agent.py" --agent . \
+    --base "$BASE" --base-sha256 "$BASE_SHA256" --packages "$PACKAGES" \
+    --combine "$WORK/admission" --combine "$WORK/services" \
+    --combine "$WORK/paths" --combine "$WORK/lifecycle" \
+    --combine "$WORK/providers" --output "$WORK/review"
+~~~
+
+Every submitted directory needs a finished report. A repeated suite,
+missing guest, changed source, different package or advisory assessment,
+or substituted evidence blocks the combined result. The reviewer checks
+the measured build sources, harness and command digests independently
+and verifies the copied records in the new directory. Retain failed and
+interrupted experiments separately. Console evidence contains synthetic
+packet measurements and is private. Command failures report a bounded
+category or test location without copying the console into the error.
 
 ## Directory fixtures and remaining provider gates
 
@@ -150,13 +176,13 @@ Follow the entire linked procedure on the signed candidate as well.
 | [T02](policy-agent-specification.md#t02-compiler-and-packet-properties) | Rust strict parsing, selector and endpoint union tests, interval property and fuzzing. `differential` checks final delivery. | Exercise the full generated range and direction matrix against the actual compiler and NICs. |
 | [T03](policy-agent-specification.md#t03-directory-integration) | `directory` runs the reader with OpenLDAP. The three local provider fixtures cover encrypted transports and changes. Rust tests cover paging, attribute ranges and normalized identity. | Run the authorized Microsoft, Authentik and Samba services separately with actual scope ACLs, replication, paging and deletion. |
 | [T04](policy-agent-specification.md#t04-accounting-and-binding) | Replay, occupancy, retirement, journal and ownership tests. `service`, `installed` and `access` observe credentials, Kea and session reuse. | Verify each actual NAS attachment and authenticated address. Include contention, roaming, privacy rotation, gaps and restart. |
-| [T05](policy-agent-specification.md#t05-time-concurrency-and-expiry) | Simulated clocks, commit fences, `faults`, `service` and routed edits bound eligibility, freezes, inspection and withdrawal. The kernel suite sends simultaneous UDP control and dynamic traffic across 64 consecutive bank switches. | Instrument both directions at the final hop under the approved default and non-default loads. Include clock failure, suspend and resume. |
+| [T05](policy-agent-specification.md#t05-time-concurrency-and-expiry) | Simulated clocks, commit fences, `faults`, `service` and routed edits bound eligibility, freezes, inspection and withdrawal. The kernel suite sends simultaneous UDP control and dynamic traffic across 64 consecutive bank switches. The kernel and fault suites measure busy TCP and UDP expiry under 2 s and 1.8 s guards. The final guard and a sibling permission remain live through the cutoff. | Instrument both directions at the final hop under the approved default and non-default loads. Include clock failure, suspend and resume. |
 | [T06](policy-agent-specification.md#t06-protocol-behavior) | `protocols`, `transports` and `kernel` exercise TCP, UDP, ICMP, SCTP, portless packets, fragments, extension headers and idle retirement. | Repeat with each physical offload setting and include path MTU feedback before and after retirement. |
 | [T07](policy-agent-specification.md#t07-real-translation-and-routing) | `translation`, `tunnel`, `owner_tunnel` cover NAT, changing prefixes, IPv6 ingress and actual TAYGA NAT64, NAT46 and chains. | Capture all legs of every configured path, aliases and protected endpoints. Verify real services and refusal points. Unknown mappings cannot count as supported. |
 | [T08](policy-agent-specification.md#t08-fault-injection-and-lifecycle) | `owner`, `service`, `installed`, `faults` and `rollback` cover migration, installed systemd units, unsynchronized startup, failure, cold boots and emergency withdrawal. State tests exercise interrupted writes. | Exercise actual A/B images, real sleep lifecycle, power loss, filesystem limits, management availability and uninstall under traffic. |
 | [T09](policy-agent-specification.md#t09-connection-ownership) | `retirement` uses the system conntrack interface to distinguish foreign, unmarked, differently zoned and independent traffic at the same IP. | Check each actual zone, translated tuple and owner transfer. Dynamic entries expire naturally. No broad deletion is available. |
 | [T10](policy-agent-specification.md#t10-diagnostics-and-privileges) | `owner`, `service` and `installed` check offline review, shadow isolation, wrong UID, pagination, blocked consumers, interrupted delivery and observed residual flows. | Compare all operator answers to independent, time-aligned captures and canaries. Confirm permissions, redaction and resource limits on the installed image. |
-| [T11](policy-agent-specification.md#t11-capacity-and-endurance) | `make capacity`, overflow and withdrawal tests. The offline reviewer recomputes unrounded metrics and rejects incomplete data. | Run maxima and one-over under contention. Measure all six 30-minute halves, equal warm-ups and the full 24-hour soak on each minimum hardware profile. |
+| [T11](policy-agent-specification.md#t11-capacity-and-endurance) | `make capacity`, overflow and withdrawal tests. The service guest fills the diagnostic queue and removes a grant during a complete, oversized update. It verifies both the survivor and the refusal of new traffic. The retirement guest uses an otherwise identical three-connection ceiling to check refusal across families with ordinary traffic still live. The offline reviewer recomputes unrounded metrics and rejects incomplete data. | Run maxima and one-over under contention. Measure all six 30-minute halves, equal warm-ups and the full 24-hour soak on each minimum hardware profile. |
 | [T12](policy-agent-specification.md#t12-local-radius-and-network-access) | `radius`, `radius_matrix` and `access` run generated FreeRADIUS, real test upstream and synthetic NAS clients. The matrix compares 14 scopes with 12 replies each, first stopped and then enforcing. Tests cover live VLAN loss, replacement and restoration. Tagged clients also test DHCP, renewal, DNS and NTP. | Execute all 25 rows with actual APs and switches, both reject choices, accounting, retry budgets, outage limits, independent access and delivered traffic. |
 
 ### Acceptance dependencies
