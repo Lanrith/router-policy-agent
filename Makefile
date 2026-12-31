@@ -2,7 +2,7 @@ CARGO ?= cargo
 LANRITH ?= ../lanrith-rust
 VERSION ?= $(shell cat VERSION)
 WORK ?= target/qualification
-SUITES ?= owner kernel differential retirement protocols service installed radius access translation tunnel faults
+SUITES ?= owner kernel differential retirement protocols service installed directory radius access translation tunnel faults
 RPA_CASES ?= 65536
 
 .PHONY: build fmt check test lint security fuzz kernel integration capacity catalogue review-lab fixtures vm package help

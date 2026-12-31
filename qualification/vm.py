@@ -22,6 +22,7 @@ SUITES = (
     "owner",
     "radius",
     "access",
+    "directory",
     "kernel",
     "differential",
     "retirement",
@@ -37,6 +38,7 @@ TOOLS = set(
         "python3",
         "python3.13",
         "bash",
+        "dash",
         "sh",
         "env",
         "mount",
@@ -277,6 +279,20 @@ def overlay(args):
     }
     for path in sorted((ROOT / "qualification").rglob("*.py")):
         files[str(path.relative_to(ROOT))] = (stat.S_IFREG | 0o644, path.read_bytes())
+    if args.suite == "directory":
+        import tempfile
+
+        from ldap_guest import stage
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            stage(root)
+            for path in sorted(root.rglob("*")):
+                if path.is_file():
+                    files["work/openldap/" + str(path.relative_to(root))] = (
+                        stat.S_IFREG | (path.stat().st_mode & 0o755),
+                        path.read_bytes(),
+                    )
     if args.fixtures:
         for path in sorted(args.fixtures.rglob("*")):
             if path.is_symlink():
@@ -314,7 +330,7 @@ def execute(args):
     # The combined NAS suite runs two FreeRADIUS servers, Kea, DNS,
     # chronyd, four observers and both clients on a single emulated CPU.
     # Keep the external NAS budget and the agent's W and L unchanged.
-    shift = 1 if args.suite == "access" else 2
+    shift = 1 if args.suite in ("access", "directory") else 2
     inputs["clock"] = (
         f"TCG instruction counting, {1 << shift} ns per instruction. Functional tests only."
     )

@@ -238,11 +238,14 @@ description: {json.dumps(RULE, separators=(",", ":"))}""")
 
 
 @contextmanager
-def openldap(path):
+def openldap(path, runtime=None):
     certificates(path)
     password = secret(path / "bind")
     admin = secret(path / "admin")
-    schema = Path("/etc/openldap/schema")
+    schema = runtime / "schema" if runtime else Path("/etc/openldap/schema")
+    module = ""
+    if runtime and (runtime / "lib/back_mdb.so").exists():
+        module = f"moduleload {runtime}/lib/back_mdb.so\n"
     if not schema.is_dir():
         schema = Path("/etc/ldap/schema")
     conf = path / "slapd.conf"
@@ -254,7 +257,7 @@ argsfile {path}/slapd.args
 TLSCACertificateFile {path}/ca.pem
 TLSCertificateFile {path}/server.pem
 TLSCertificateKeyFile {path}/server.key
-database mdb
+{module}database mdb
 maxsize 16777216
 directory {path}
 suffix "{DOMAIN}"
