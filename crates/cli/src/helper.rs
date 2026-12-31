@@ -99,16 +99,26 @@ impl Proof {
             }
         }
         let position = &request.position;
-        let head = position
-            .high_water(Path::new("/run/lanrith-radius"))
-            .map_err(|error| match error {
-                evidence::radius::JournalError::Busy => Error::Superseded,
-                _ => Error::Generation,
-            })?;
+        // A concurrent append briefly truncates the locked high-water
+        // file. Reopen and authenticate the position after that write,
+        // without ever holding a lock across a commit. No retry can move
+        // the proposal's original deadline or delay the producer.
+        let until =
+            clock::boot_ms().saturating_add(4.min(self.profile.timing().withdrawal_ms / 16));
+        let head = loop {
+            match position.high_water(Path::new("/run/lanrith-radius")) {
+                Ok(value) => break value,
+                Err(evidence::radius::JournalError::Busy) if clock::boot_ms() < until => {
+                    std::thread::sleep(Duration::from_micros(150));
+                }
+                Err(evidence::radius::JournalError::Busy) => return Err(Error::Superseded),
+                Err(_) => return Err(Error::Generation),
+            }
+        };
         if head > position.cursor {
             // The writer has no permission to read the journal payload.
             // Ask its separately authenticated collector for proof that
-            // every intervening frame was a harmless Interim-Update.
+            // the intervening events preserved all live session identities.
             let proof: Fence = tokio::runtime::Handle::current()
                 .block_on(ipc::request(
                     ipc::CONTINUITY,
@@ -153,6 +163,12 @@ fn operation(
                 &routes,
                 || proof.check(&update, &routes),
                 || serial.issue(),
+                || {
+                    crate::reader::receipt::activation(
+                        Path::new(crate::reader::receipt::VERIFIED),
+                        proof.reader,
+                    )
+                },
             )?
         }
     })

@@ -284,12 +284,13 @@ impl Backend {
         self.current = None;
         withdraw(&self.seal)
     }
-    pub fn publish(
+    pub fn publish<G>(
         &mut self,
         request: &Publish,
         routes: &Routes,
         mut check: impl FnMut() -> Result<Clock>,
         issue: impl FnMut() -> Result<u32>,
+        enter: impl FnOnce() -> Result<G>,
     ) -> Result<Readback> {
         let now = check()?;
         request.validate(&self.site, self.profile, self.last, now)?;
@@ -337,6 +338,7 @@ impl Backend {
             margin,
             until.saturating_add(self.profile.timing().withdrawal_ms * 2),
         )?;
+        let activation = enter()?;
         let fresh = check()?;
         fresh.check(now, self.profile).map_err(|_| Error::Clock)?;
         if fresh.boot_ms + margin >= until
@@ -353,9 +355,10 @@ impl Backend {
         // current at commit, or move the guard past its original cutoff.
         // An ambiguous activation still requires withdrawal.
         check().map_err(|error| match error {
-            Error::Superseded => Error::Generation,
+            Error::Superseded => Error::ActivationSuperseded,
             other => other,
         })?;
+        drop(activation);
         let inspected = next.inspect_at(next.generation, margin)?;
         self.current = Some(next);
         Ok(inspected)

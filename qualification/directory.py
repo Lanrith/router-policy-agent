@@ -83,7 +83,17 @@ def wait(peers, label, count, change=None, invalid=0):
 
 def identities():
     records = json.loads(run(k.PREFIX + "status", "grants"))["entries"]
-    return sorted((x["group"], x["rule"], x["revision"], x["episode"]) for x in records)
+    return sorted(
+        (
+            x["issuer"],
+            x["device_id"],
+            x["group"],
+            x["rule"],
+            x["revision"],
+            x["episode"],
+        )
+        for x in records
+    )
 
 
 def exercise(path, peers):

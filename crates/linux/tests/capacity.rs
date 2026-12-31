@@ -365,6 +365,7 @@ fn t11_isolated_capacity() {
                 token += 1;
                 Ok(token)
             },
+            || Ok(()),
         );
         let elapsed = start.elapsed();
         println!(

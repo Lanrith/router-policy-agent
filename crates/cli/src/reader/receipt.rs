@@ -2,19 +2,20 @@
 //! No identity, directory records or credentials are visible to the helper.
 use crate::Result;
 use evidence::directory::{Snapshot, Watermark};
-use linux::files;
+use linux::{clock, files, writer};
+use rustix::fs::{Mode, OFlags, open};
 use std::{
-    fs::File,
+    fs::{File, TryLockError},
     os::unix::fs::{FileExt, MetadataExt},
     path::Path,
+    time::Duration,
 };
 
 pub(crate) const VERIFIED: &str = "/run/router-policy-reader/verified";
 const HEADER: &[u8; 4] = b"LRD1";
 const SIZE: usize = HEADER.len() + 2 * 64;
 
-fn open_receipt(path: &Path) -> Result<File> {
-    use rustix::fs::{Mode, OFlags, open};
+fn open_receipt(path: &Path, exclusive: bool) -> Result<File> {
     let fd = open(
         path,
         OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -31,10 +32,54 @@ fn open_receipt(path: &Path) -> Result<File> {
     {
         return Err(files::Error::Authority.into());
     }
-    file.try_lock().map_err(|_| files::Error::Authority)?;
+    if exclusive {
+        file.try_lock().map_err(|_| files::Error::Authority)?;
+    }
     file.set_len(0).map_err(|_| files::Error::Unavailable)?;
     rustix::fs::fchmod(&file, Mode::from_raw_mode(0o640)).map_err(|_| files::Error::Unavailable)?;
     Ok(file)
+}
+
+fn lock_target(path: &Path, reader: u32, directory: bool) -> Result<File> {
+    let kind = if directory {
+        OFlags::DIRECTORY
+    } else {
+        OFlags::empty()
+    };
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | kind,
+        Mode::empty(),
+    )
+    .map_err(|_| files::Error::Unavailable)?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(|_| files::Error::Unavailable)?;
+    if meta.uid() != reader
+        || meta.mode() & 0o027 != 0
+        || (!directory && (!meta.is_file() || meta.nlink() != 1))
+    {
+        return Err(files::Error::Authority.into());
+    }
+    Ok(file)
+}
+
+fn shared(file: &File) -> std::result::Result<(), writer::Error> {
+    file.try_lock_shared().map_err(|error| match error {
+        TryLockError::WouldBlock => writer::Error::Superseded,
+        TryLockError::Error(_) => writer::Error::Authority,
+    })
+}
+
+/// Admit an activation only while no receipt change is pending. Hold the
+/// directory fd across the final proof, the Netlink swap and its postcheck.
+/// No lock spans a directory query, staging, the full readback or IPC reply.
+pub(crate) fn activation(path: &Path, reader: u32) -> std::result::Result<File, writer::Error> {
+    let parent = path.parent().ok_or(writer::Error::Authority)?;
+    let active = lock_target(parent, reader, true).map_err(|_| writer::Error::Authority)?;
+    shared(&active)?;
+    let intent = lock_target(path, reader, false).map_err(|_| writer::Error::Authority)?;
+    shared(&intent)?;
+    Ok(active)
 }
 
 struct Head {
@@ -45,19 +90,48 @@ struct Head {
 }
 
 pub(super) struct Publisher {
+    _publisher: File,
+    active: File,
     file: File,
     previous: Option<Head>,
 }
 
 impl Publisher {
     pub(super) fn open(path: &Path) -> Result<Self> {
+        let parent = path.parent().ok_or(files::Error::Authority)?;
+        let uid = rustix::process::geteuid().as_raw();
         Ok(Self {
-            file: open_receipt(path)?,
+            _publisher: open_receipt(&parent.join("publisher"), true)?,
+            active: lock_target(parent, uid, true)?,
+            file: open_receipt(path, false)?,
             previous: None,
         })
     }
 
-    pub(super) fn advance(&mut self, snapshot: &Snapshot) -> Result<()> {
+    pub(super) fn advance(&mut self, snapshot: &Snapshot, withdrawal_ms: u64) -> Result<()> {
+        // Close admission first. Allow one already-admitted swap to
+        // finish on its original, pre-armed guard. If the helper stalls
+        // or the gate cannot be taken, publish the new receipt anyway.
+        // Its postcheck and the kernel window still fence the prior read.
+        let pending = self.file.try_lock().is_ok();
+        let until = clock::boot_ms().saturating_add(10.min(withdrawal_ms / 8));
+        if pending {
+            while let Err(TryLockError::WouldBlock) = self.active.try_lock() {
+                if clock::boot_ms() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        let result = self.write(snapshot);
+        self.active
+            .unlock()
+            .map_err(|_| files::Error::Unavailable)?;
+        self.file.unlock().map_err(|_| files::Error::Unavailable)?;
+        result
+    }
+
+    fn write(&mut self, snapshot: &Snapshot) -> Result<()> {
         let head = Head {
             issuer: snapshot.issuer().to_owned(),
             started_ms: snapshot.started_ms(),
@@ -132,7 +206,11 @@ mod tests {
     #[test]
     fn pending_work_may_cross_only_continuously_identical_complete_reads() {
         let root = std::env::temp_dir().join(format!("directory-head-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let path = root.join("verified");
         let mut publisher = Publisher::open(&path).unwrap();
         let current =
@@ -140,11 +218,11 @@ mod tests {
         let first = observation(1, "a");
         let later = observation(2, "a");
         assert!(!current(&first));
-        publisher.advance(&first).unwrap();
+        publisher.advance(&first, 2_000).unwrap();
         assert!(Publisher::open(&path).is_err());
         assert!(current(&first));
         assert!(!current(&later));
-        publisher.advance(&later).unwrap();
+        publisher.advance(&later, 2_000).unwrap();
         assert!(current(&first) && current(&later));
         let records = Records {
             devices: vec![],
@@ -155,10 +233,21 @@ mod tests {
             }],
         };
         let changed = Snapshot::complete("issuer".into(), 3, "a".into(), None, records).unwrap();
-        publisher.advance(&changed).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        publisher.file.try_lock().unwrap();
+        assert!(matches!(
+            activation(&path, uid),
+            Err(writer::Error::Superseded)
+        ));
+        publisher.file.unlock().unwrap();
+        let suspended = activation(&path, uid).unwrap();
+        // A frozen helper cannot prevent supersession.
+        publisher.advance(&changed, 2_000).unwrap();
+        drop(suspended);
+        assert!(activation(&path, uid).is_ok());
         assert!(current(&changed) && !current(&later));
         let returned = observation(4, "a");
-        publisher.advance(&returned).unwrap();
+        publisher.advance(&returned, 2_000).unwrap();
         assert!(!current(&changed) && !current(&first) && !current(&later));
         assert!(current(&returned));
         publisher
@@ -172,6 +261,7 @@ mod tests {
         assert!(Publisher::open(&path).is_ok());
         assert!(!current(&returned));
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(root.join("publisher")).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 }

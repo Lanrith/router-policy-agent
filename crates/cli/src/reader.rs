@@ -1,11 +1,11 @@
 use crate::{Failure, MAX_CONFIG, READER, RECONCILER, Result, event, output, read, service};
 use clap::{Parser, Subcommand};
 use evidence::{
-    directory::{Error, MAX_SNAPSHOT, Snapshot},
+    directory::{Document, Error, MAX_SNAPSHOT, Snapshot},
     ldap,
 };
 use linux::{clock, files, ipc};
-use policy::timing::Profile;
+use policy::timing::{Clock, Profile};
 use reconcile::config::{Installation, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,6 +17,37 @@ use tokio::time::{Instant, sleep_until};
 use zeroize::Zeroizing;
 
 pub(crate) mod receipt;
+
+// Account for the bounded transport envelope separately. The snapshot
+// itself is still checked against MAX_SNAPSHOT before and after transfer.
+pub(crate) const MAX_READ: usize = MAX_SNAPSHOT + 256;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifiedRead {
+    schema: u8,
+    pub(crate) started: Clock,
+    pub(crate) completed: Clock,
+    pub(crate) snapshot: Snapshot,
+}
+
+impl VerifiedRead {
+    pub(crate) fn validate(&self, now: Clock, profile: Profile) -> Result<()> {
+        if self.schema != 1
+            || self
+                .started
+                .utc_ms
+                .checked_sub(self.snapshot.started_ms())
+                .is_none_or(|lag| lag > profile.timing().source_lag_ms)
+            || self.completed.check(self.started, profile).is_err()
+            || now.check(self.completed, profile).is_err()
+            || self.completed.boot_ms - self.started.boot_ms > profile.timing().read_ms
+        {
+            return Err(Error::Revision.into());
+        }
+        Ok(())
+    }
+}
 
 const MAPPING: &str = "/etc/router-policy-agent/reader-v1.json";
 const CA: &str = "/run/credentials/router-policy-reader.service/ca.pem";
@@ -84,18 +115,28 @@ async fn refresh(
         anchor.utc_ms,
     )
     .await?;
+    // Capture completion before disk or IPC queuing. The original
+    // collection time, less the qualified replica lag, still bounds L.
+    let completed = clock::sample();
     if let Some(file) = progress {
-        file.advance(&snapshot)?;
+        file.advance(&snapshot, profile.timing().withdrawal_ms)?;
     }
     let now = clock::trusted(profile)?;
     if now.check(anchor, profile).is_err() || now.boot_ms - anchor.boot_ms > site.timing.read_ms {
         return Err(Error::Timeout.into());
     }
+    let read = VerifiedRead {
+        schema: 1,
+        started: anchor,
+        completed,
+        snapshot,
+    };
+    read.validate(now, profile)?;
     let receipt: ipc::Receipt = ipc::request(
         ipc::DIRECTORY,
         server,
-        &snapshot,
-        MAX_SNAPSHOT,
+        &read,
+        MAX_READ,
         1024,
         Duration::from_millis(site.timing.installation_ms),
     )
@@ -205,11 +246,77 @@ pub async fn start(options: Options) -> Result<()> {
             let snapshot =
                 fetch(&config, &ca, &password_file, None, clock::sample().utc_ms).await?;
             let records = snapshot.records();
-            output(
-                &json!({"complete":true,"authority":snapshot.watermark().authority,
-                "started_ms":snapshot.started_ms(),"devices":records.devices.len(),"groups":records.groups.len(),
-                "invalid_groups":records.groups.iter().filter(|group|group.document.parse().is_err()).count()}),
-            )
+            let mut policies = 0;
+            let mut invalid = 0;
+            let mut direct_memberships = 0;
+            for group in &records.groups {
+                if matches!(group.document, Document::Absent) {
+                    continue;
+                }
+                if group.document.parse().is_ok() {
+                    policies += 1;
+                    direct_memberships += group.members.len();
+                } else {
+                    invalid += 1;
+                }
+            }
+            output(&json!({
+                "complete":true, "authority":snapshot.watermark().authority,
+                "started_ms":snapshot.started_ms(),
+                "content_sha256":snapshot.watermark().content,
+                "revision":snapshot.watermark().revision,
+                "devices":records.devices.len(),
+                "active_devices":records.devices.iter().filter(|d| d.active).count(),
+                "groups":records.groups.len(),
+                "invalid_groups":invalid,
+                "policy_groups":policies,
+                "direct_policy_memberships":direct_memberships,
+            }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evidence::directory::Records;
+    use policy::timing::Timing;
+
+    #[test]
+    fn completion_is_distinct_from_observation_and_transport_delay() {
+        let profile = Timing::default().validate(60_000).unwrap();
+        let clock = |t| Clock {
+            utc_ms: 200_000 + t,
+            boot_ms: t,
+        };
+        let mut read = VerifiedRead {
+            schema: 1,
+            started: clock(5_000),
+            completed: clock(15_000),
+            snapshot: Snapshot::complete(
+                "issuer".to_owned(),
+                clock(3_000).utc_ms,
+                "authority".to_owned(),
+                None,
+                Records {
+                    devices: vec![],
+                    groups: vec![],
+                },
+            )
+            .unwrap(),
+        };
+        let now = clock(17_000);
+        read.validate(now, profile).unwrap();
+        assert!(read.validate(clock(14_999), profile).is_err());
+        read.completed = clock(15_001);
+        assert!(read.validate(now, profile).is_err());
+        read.completed = clock(4_999);
+        assert!(read.validate(now, profile).is_err());
+        read.completed = clock(15_000);
+        read.started = clock(5_001);
+        assert!(read.validate(now, profile).is_err());
+        read.started = clock(5_000);
+        read.completed.boot_ms -= 101;
+        assert!(read.validate(now, profile).is_err());
     }
 }

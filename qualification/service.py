@@ -56,10 +56,11 @@ def directory(enabled=True, count=1):
 
 
 def submit(records):
+    started = k.now()
     snapshot = dict(
         schema=1,
         issuer="testing",
-        started_ms=k.now()["utc_ms"],
+        started_ms=started["utc_ms"],
         watermark=dict(authority="b" * 64, content=digest(encode(records))),
         records=records,
     )
@@ -77,11 +78,17 @@ def submit(records):
             )
         )
     )
-    receipt = k.request(DIRECTORY, snapshot, k.USERS["reader"])
+    frame = {
+        "schema": 1,
+        "started": started,
+        "completed": k.now(),
+        "snapshot": snapshot,
+    }
+    receipt = k.request(DIRECTORY, frame, k.USERS["reader"])
     require(receipt["accepted"], ("directory rejected", receipt))
 
 
-def facts(sequence=1):
+def facts(sequence=1, *, additional=()):
     # Use the owner sampler's schema. An expected VLAN in an Accept
     # cannot stand in for the actual untagged placement from accounting.
     start = k.now()
@@ -98,6 +105,11 @@ def facts(sequence=1):
         dict(**proof, kind="dhcp", address=endpoint(0, 4)),
         dict(**proof, kind="authenticated_ipv6", address=endpoint(0, 6)),
     ]
+    claims.extend(
+        proof
+        | {"kind": "dhcp", "network": network, "mac": address_mac, "address": address}
+        for network, address_mac, address in additional
+    )
     links = dict(verified=["lan0", "lan1"], assignments=[])
     k.save(
         k.DATA / "facts.json",
@@ -154,6 +166,7 @@ def begin(emit, sequence):
             source="upstream",
         ),
     )
+    started = int(time.time())
     emit(
         "start",
         dict(
@@ -163,13 +176,14 @@ def begin(emit, sequence):
             mac=mac(0),
             addresses=[endpoint(0, 4), endpoint(0, 6)],
             vlan=0,
-            event_s=int(time.time()),
+            event_s=started,
             delay_s=0,
             session_s=0,
         ),
     )
     facts(sequence)
     k.refresh()
+    return started
 
 
 def health():

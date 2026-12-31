@@ -105,6 +105,8 @@ pub(crate) struct Health {
     pub owner_revision: String,
     pub reader_failure: Option<Progress>,
     pub last_directory_ms: Option<u64>,
+    pub directory_started_ms: Option<u64>,
+    pub directory_completed_ms: Option<u64>,
     pub last_collection_ms: Option<u64>,
     pub inspection: Option<Readback>,
     pub withdrawal_ms: Option<u64>,
@@ -120,6 +122,7 @@ pub(crate) struct Health {
 
 fn grant_summary(grant: &Contribution) -> Value {
     json!({"group":grant.provenance.group_id,"rule":grant.provenance.rule_id,
+        "issuer":grant.provenance.issuer,"device_id":grant.provenance.episode.device_id,
         "revision":grant.provenance.revision,"device":grant.device,
         "episode":grant.provenance.episode.ownership_generation,
         "direction":grant.rule.direction(),"service":grant.rule.service(),
@@ -223,8 +226,8 @@ impl Health {
                     .reader_failure
                     .map(|p| p.retry_boot_ms.saturating_sub(now.boot_ms))
                     .or_else(|| {
-                        directory
-                            .map(|d| self.timing.directory_ms.saturating_sub(age(d.started_ms())))
+                        self.directory_started_ms
+                            .map(|ms| self.timing.directory_ms.saturating_sub(age(ms)))
                     });
                 let next_end = engine
                     .current()
@@ -237,6 +240,8 @@ impl Health {
                     "sampled_ms":now.utc_ms,"clock_trusted":self.clock_trusted,
                     "last_directory_ms":self.last_directory_ms,"last_collection_ms":self.last_collection_ms,
                     "directory_age_ms":self.last_directory_ms.map(age),
+                    "directory_started_ms":self.directory_started_ms,
+                    "directory_completed_ms":self.directory_completed_ms,
                     "collection_age_ms":self.last_collection_ms.map(age),
                     "reader_failure":self.reader_failure,"retry_ms":retry,
                     "evidence_issues":batch.map(|b|&b.issues),"bindings":batch.map(|b|b.bindings.len()),

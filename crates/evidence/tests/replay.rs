@@ -832,3 +832,43 @@ fn t11_exhausted_negative_reserve_requires_authenticated_resynchronization() {
     assert!(check.retired.contains("a") && check.retired.contains(&unique_login(last + 2).id));
     assert!(check.retired.valid(check.cursor));
 }
+
+#[test]
+fn t05_unrelated_logins_do_not_fence_live_bindings_but_replacements_and_starts_do() {
+    let mut stream = replay(0);
+    admitted(&mut stream, 1, "a", 100);
+    let initial = Position::from(stream.checkpoint().unwrap());
+    let mut refused = login("r", Source::Upstream);
+    refused.upstream = Upstream::Reject;
+    refused.accepted = false;
+    refused.source = None;
+    refused.supplied_vlan = None;
+    stream
+        .apply(&frame(3, 101, Event::Admission(refused)), now(101))
+        .unwrap();
+    assert!(stream.unchanged_since(&initial));
+
+    let mut other = login("b", Source::LocalDefault);
+    other.attachment = "other".into();
+    stream
+        .apply(&frame(4, 102, Event::Admission(other)), now(102))
+        .unwrap();
+    assert!(stream.unchanged_since(&initial));
+    assert_eq!(stream.sessions().count(), 1);
+    let mut start = report("b", 103, 0);
+    start.attachment = "other".into();
+    stream
+        .apply(&frame(5, 103, Event::Start(start)), now(103))
+        .unwrap();
+    assert!(!stream.unchanged_since(&initial));
+
+    let latest = Position::from(stream.checkpoint().unwrap());
+    stream
+        .apply(
+            &frame(6, 104, Event::Admission(login("c", Source::OutageCache))),
+            now(104),
+        )
+        .unwrap();
+    assert!(!stream.unchanged_since(&latest));
+    assert_eq!(stream.sessions().count(), 0);
+}

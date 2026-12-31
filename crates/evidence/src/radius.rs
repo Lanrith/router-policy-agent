@@ -213,7 +213,7 @@ pub struct Replay {
     allowed: BTreeSet<String>,
     restart_ms: u64,
     checkpoint: Checkpoint,
-    // Last receipt which was not a verified, identity-preserving refresh.
+    // Last receipt that could change any established binding or conflict.
     // A collector restart must establish its own baseline.
     changed: u64,
     seen: VecDeque<String>,
@@ -270,9 +270,10 @@ impl Replay {
         Ok(&self.checkpoint)
     }
 
-    /// Only an authenticated, already checked series of same-session
-    /// Interim-Updates may pass an outstanding proposal. This is a fence
-    /// check only. It never moves any observation in the proposal.
+    /// Prove that the authenticated suffix has no effect on the bindings
+    /// in a pending proposal. Never move an observation in the proposal.
+    /// Every new Start requires a new computation, including a potential
+    /// conflicting claim from a session that cannot contribute grants.
     pub fn unchanged_since(&self, position: &Position) -> bool {
         self.valid
             && self.checkpoint.epoch == position.epoch
@@ -340,6 +341,7 @@ impl Replay {
             return Err(Error::Capacity);
         }
         let nas = &frame.nas_id;
+        let prior_sessions = self.sessions.len();
         let same_session = match &frame.event {
             Event::Interim(report) => self.sessions.get(&report.admission_id).is_some_and(|old| {
                 old.coherent
@@ -403,7 +405,15 @@ impl Replay {
         {
             self.checkpoint.retired.close(frame.cursor);
         }
-        if !same_session || !matches!(outcome, Outcome::Observed | Outcome::Duplicate) {
+        // An admission can only remove live sessions, never create or
+        // alter one. Replacement, reclamation and overflow all go through
+        // retire(). A refused login or an unrelated pending admission has
+        // no ownership until a Start and must not interrupt an existing flow.
+        let safe_admission = matches!(frame.event, Event::Admission(_))
+            && self.sessions.len() == prior_sessions
+            && self.resync_required() == 0;
+        let refresh = same_session && matches!(outcome, Outcome::Observed | Outcome::Duplicate);
+        if !safe_admission && !refresh {
             self.changed = frame.cursor;
         }
         if outcome == Outcome::Skew {

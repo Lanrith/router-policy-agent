@@ -186,7 +186,13 @@ fn isolated_publication() {
         request.anchor = routes.sampled;
         request.revision.generation = i;
         let response = backend
-            .publish(&request, &routes, || Ok(clock::sample()), &mut issue)
+            .publish(
+                &request,
+                &routes,
+                || Ok(clock::sample()),
+                &mut issue,
+                || Ok(()),
+            )
             .unwrap();
         assert_eq!(response.outcome, Outcome::Verified);
         assert_eq!(
@@ -200,7 +206,13 @@ fn isolated_publication() {
         assert_eq!(backend.inspect().unwrap().revision, Some(request.revision));
         assert!(
             backend
-                .publish(&request, &routes, || Ok(clock::sample()), &mut issue)
+                .publish(
+                    &request,
+                    &routes,
+                    || Ok(clock::sample()),
+                    &mut issue,
+                    || Ok(())
+                )
                 .is_err()
         );
     }
@@ -218,7 +230,13 @@ fn isolated_publication() {
     request.anchor = early;
     request.revision.generation = 6;
     backend
-        .publish(&request, &routes, || Ok(clock::sample()), &mut issue)
+        .publish(
+            &request,
+            &routes,
+            || Ok(clock::sample()),
+            &mut issue,
+            || Ok(()),
+        )
         .unwrap();
     request.grants = vec![grant()];
     request.anchor = clock::sample();
@@ -242,6 +260,7 @@ fn isolated_publication() {
             Ok(sample)
         },
         &mut issue,
+        || Ok(()),
     );
     assert_eq!(checks, 3);
     assert!(result.is_err(), "late carryover reached activation");
@@ -279,6 +298,7 @@ fn isolated_publication() {
                 }
             },
             &mut issue,
+            || Ok(()),
         );
         match number {
             9 | 10 => {
@@ -286,7 +306,7 @@ fn isolated_publication() {
                 assert_eq!(backend.inspect().unwrap().revision.unwrap().generation, 8);
             }
             12 => {
-                assert_eq!(result.unwrap_err(), Error::Generation);
+                assert_eq!(result.unwrap_err(), Error::ActivationSuperseded);
                 assert!(
                     backend.inspect().is_err(),
                     "activation changed the active bank"

@@ -5,11 +5,10 @@ use crate::{
     COLLECTOR, Failure, HELPER, HISTORY, MAX_BATCH, MAX_CONFIG, READER, RECONCILER, Result,
     collector::{Ack, Update},
     event,
-    reader::Progress,
+    reader::{MAX_READ, Progress, VerifiedRead},
     service,
     status::{self, Health, Query},
 };
-use evidence::directory::{MAX_SNAPSHOT, Snapshot};
 use linux::{
     clock, control, files, ipc,
     writer::{Outcome, Publish, Readback, Request},
@@ -393,16 +392,23 @@ impl Owner {
         ack
     }
 
-    async fn handle_directory(&mut self, snapshot: Snapshot) -> ipc::Receipt {
-        let started = snapshot.started_ms();
-        let result = self
-            .now()
-            .and_then(|now| self.engine.directory(snapshot, now).map_err(Into::into));
+    async fn handle_directory(&mut self, read: VerifiedRead) -> ipc::Receipt {
+        let started = read.snapshot.started_ms();
+        let collected = read.started.utc_ms;
+        let completed = read.completed.utc_ms;
+        let result = self.now().and_then(|now| {
+            read.validate(now, self.profile)?;
+            self.engine
+                .directory(read.snapshot, now)
+                .map_err(Into::into)
+        });
         match result {
             Ok(()) => {
                 self.health.directory_changed();
                 self.health.reader_failure = None;
                 self.health.last_directory_ms = Some(started);
+                self.health.directory_started_ms = Some(collected);
+                self.health.directory_completed_ms = Some(completed);
                 if let Err(error) = self.refresh().await {
                     self.failed(error).await
                 }
@@ -475,10 +481,10 @@ pub(crate) async fn serve() -> Result<()> {
         1024,
         100,
     )?;
-    let mut directory = listener::<Snapshot, ipc::Receipt>(
+    let mut directory = listener::<VerifiedRead, ipc::Receipt>(
         ipc::DIRECTORY,
         files::account(READER)?,
-        MAX_SNAPSHOT,
+        MAX_READ,
         1024,
         profile.timing().installation_ms,
     )?;
@@ -525,7 +531,7 @@ pub(crate) async fn serve() -> Result<()> {
                 let now=clock::sample();
                 let accepted=report.attempt_ms<=now.utc_ms && report.consecutive>0
                     && report.retry_boot_ms<=now.boot_ms.saturating_add(profile.timing().directory_ms)
-                    && owner.health.last_directory_ms.is_none_or(|ms|report.attempt_ms>=ms);
+                    && owner.health.directory_started_ms.is_none_or(|ms|report.attempt_ms>=ms);
                 if accepted {
                     owner.health.reader_failure=Some(report);
                     if owner.health.reason!="emergency_disabled" {

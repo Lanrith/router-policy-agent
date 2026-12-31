@@ -89,6 +89,8 @@ pub enum Error {
     Authority,
     #[error("writer_superseded")]
     Superseded,
+    #[error("writer_activation_superseded")]
+    ActivationSuperseded,
     #[error("writer_generation")]
     Generation,
     #[error("writer_expired")]
