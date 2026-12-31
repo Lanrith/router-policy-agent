@@ -10,7 +10,8 @@ from qualification.network import require, run
 SITE = Path("/work/site")
 CONFIG = SITE / "etc/router-policy-agent/agent-v1.json"
 READER = CONFIG.with_name("reader-v1.json")
-RULESET = SITE / "etc/nftables.conf"
+RULESET = SITE / "usr/lib/lanrith-build/additive-shadow.nft"
+SHADOW = SITE / "etc/nftables.conf"
 EXTENSION = SITE / "usr/share/lanrith/policy-v3.nft"
 
 
@@ -126,6 +127,8 @@ def main():
     for iface in interfaces:
         run("ip", "link", "add", iface, "type", "dummy")
         flags.extend(["--interface", iface])
+    require("r3_" not in SHADOW.read_text(), "active hook in shadow")
+    run("nft", "-c", "-f", str(SHADOW))
     run("nft", "-f", str(RULESET))
     run("nft", "-f", str(EXTENSION))
     observed = inspect("router-policy-profile", "inspect")

@@ -101,7 +101,7 @@ if __name__ == "__main__":
                     "usr/lib/sysusers.d/85-lanrith-additive",
                 )
             )
-            or name == "etc/nftables.conf"
+            or name in ("etc/nftables.conf", "usr/lib/lanrith-build/additive-shadow.nft")
         ):
             target = args.output / "site" / name
             target.parent.mkdir(exist_ok=True, parents=True)
