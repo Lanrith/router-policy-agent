@@ -5,7 +5,7 @@ WORK ?= target/qualification
 SUITES ?= owner kernel differential retirement protocols service installed directory radius access translation tunnel faults
 RPA_CASES ?= 65536
 
-.PHONY: build fmt check test lint security fuzz kernel integration capacity catalogue review-lab fixtures vm package help
+.PHONY: build fmt check test lint security fuzz kernel integration capacity catalogue review-lab fixtures vm qualify package help
 ## build: Build the seven Rust commands for Linux
 build:
 	$(CARGO) build --locked --workspace --release
@@ -72,6 +72,12 @@ vm: build fixtures
 			--work "$(WORK)/$$suite" --suite "$$suite" --fixtures "$(WORK)/fixtures" \
 			--binaries target/release; \
 	done
+
+## qualify: Test an exact candidate package set and retain paired VM receipts
+qualify:
+	@test -n "$(BASE)" && test -n "$(BASE_SHA256)" && test -n "$(PACKAGES)"
+	python3 "$(LANRITH)/scripts/qualify/policy_agent.py" --agent . --base "$(BASE)" \
+		--base-sha256 "$(BASE_SHA256)" --packages "$(PACKAGES)" --output "$(WORK)/evidence"
 
 ## package: Stage audited Debian components in a new directory
 package: check security
