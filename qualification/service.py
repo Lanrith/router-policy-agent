@@ -37,22 +37,26 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def directory(enabled=True, count=1, *, revision=None, accept=True):
-    records = {
+def groups(entries):
+    return {
         "devices": [{"id": "device-1", "key": mac(0), "mac": mac(0), "active": True}],
         "groups": [
             {
                 "id": f"group-{index:03}",
                 "members": ["device-1"],
                 "document": {
-                    "policy": encode({"schema_version": 3, "rules": [RULE]}).decode()
+                    "policy": encode(
+                        {"schema_version": 3, "rules": [dict(RULE, ports=[port])]}
+                    ).decode()
                 },
             }
-            for index in range(1, count + 1)
-        ]
-        if enabled
-        else [],
+            for index, port in entries
+        ],
     }
+
+
+def directory(enabled=True, count=1, *, revision=None, accept=True):
+    records = groups((index, 9000) for index in range(1, count + 1) if enabled)
     submit(records, revision=revision, accept=accept)
 
 
@@ -440,6 +444,62 @@ def interrupted_directory(peers):
     print("T05 stalled directory delivery could not renew a stale grant", flush=True)
 
 
+@contextmanager
+def occupied_diagnostics():
+    """Fill the private test service's bounded read-only operator queue."""
+    clients = []
+    try:
+        for _ in range(16):
+            client = socket.socket(socket.AF_UNIX)
+            clients.append(client)
+            client.setblocking(False)
+            try:
+                client.connect(STATUS)
+            except BlockingIOError:
+                break
+        else:
+            raise AssertionError("unbounded diagnostic queue")
+        yield
+    finally:
+        for client in clients:
+            client.close()
+
+
+def overload(peers):
+    """Apply a complete withdrawal even when none of the additions fit."""
+    submit(groups([(1, 9000), (2, 9003)]))
+    wait_for(lambda h: h["report"]["contributions"] == 4 and h["reason"] == "verified")
+    probe(peers, 0, 4, 9003, True, source=48220)
+    # Two addresses per group. The old group 2 is absent, group 1 stays
+    # unchanged and the new groups exceed the 1,024 contribution budget.
+    over = groups([(1, 9000), *((i, 9004) for i in range(3, 515))])
+    k.refresh()
+    facts()
+    with occupied_diagnostics():
+        start = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        submit(over)
+        probe(peers, 0, 4, 9003, False, 0.12, 48220)
+        elapsed = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - start
+        require(elapsed < 2_000_000_000, "late overloaded withdrawal")
+        probe(peers, 0, 4, 9004, False, 0.12, 48221)
+        probe(peers, 0, 4, 9000, True, 0.12, 48222)
+    wait_for(
+        lambda h: (
+            h["reason"] == "capacity"
+            and h["report"]["overflow"]
+            and h["report"]["contributions"] == 2
+        )
+    )
+    probe(peers, 0, 6, 9004, False, 0.12, 48221)
+    probe(peers, 0, 6, 9000, True, 0.12, 48222)
+    directory()
+    wait_for(lambda h: h["reason"] == "verified" and not h["report"]["overflow"])
+    print(
+        json.dumps({"test": "T11", "step": "overload", "withdrawal_bound_ns": elapsed}),
+        flush=True,
+    )
+
+
 def blocked_consumer():
     client = socket.socket(socket.AF_UNIX)
     client.settimeout(1)
@@ -556,6 +616,7 @@ def main():
             )
             probe(peers, 0, 4, 9000, True)
             interrupted_directory(peers)
+            overload(peers)
             blocked = blocked_consumer()
             t0 = time.monotonic()
             emit("stop", {"admission_id": ID, "session_id": SESSION})

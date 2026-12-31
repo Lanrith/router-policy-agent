@@ -20,6 +20,7 @@ pub const STATUS: &str = "/run/router-policy-reconcile/status.sock";
 pub const CONTINUITY: &str = "/run/router-policy-collector/continuity.sock";
 pub const WRITER: &str = "/run/router-policy-helper/writer.sock";
 const MAGIC: &[u8; 4] = b"LRP1";
+const MAX_PENDING_QUERIES: i32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Error {
@@ -69,6 +70,12 @@ pub fn bind(path: &str) -> Result<UnixListener, Error> {
         std::fs::remove_file(path).map_err(|_| Error::Io)?;
     }
     let listener = UnixListener::bind(path).map_err(|_| Error::Io)?;
+    // Bound pending diagnostics separately from the reader, collector,
+    // continuity and writer channels. A slow operator must not consume
+    // the system's default listener queue or an evidence slot.
+    if path == Path::new(STATUS) {
+        rustix::net::listen(&listener, MAX_PENDING_QUERIES).map_err(|_| Error::Io)?;
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
         .map_err(|_| Error::Io)?;
     Ok(listener)
