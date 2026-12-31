@@ -83,19 +83,23 @@ class Peer:
                 "dev",
                 dev,
             )
-            for port in (443, 444, 9000, 9001, 9002, 9003, 9004, 9010, 9011):
-                tcp = port in (443, 444, 9010, 9011)
-                sock = socket.socket(
-                    family(version), socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
-                )
-                if version == 6:
-                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                sock.bind((endpoint(index, version), port))
-                if tcp:
-                    sock.listen(16)
-                self.selector.register(
-                    sock, selectors.EVENT_READ, self.accept if tcp else self.echo
-                )
+            self.listen(version, endpoint(index, version))
+        return True
+
+    def listen(self, version, address):
+        for port in (443, 444, 9000, 9001, 9002, 9003, 9004, 9010, 9011):
+            tcp = port in (443, 444, 9010, 9011)
+            sock = socket.socket(
+                family(version), socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
+            )
+            if version == 6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind((address, port))
+            if tcp:
+                sock.listen(16)
+            self.selector.register(
+                sock, selectors.EVENT_READ, self.accept if tcp else self.echo
+            )
         return True
 
     def echo(self, sock):
@@ -119,7 +123,7 @@ class Peer:
         self.selector.unregister(sock)
         sock.close()
 
-    def probe(self, version, port, timeout=0.18, source=0, target=None):
+    def probe(self, version, port, timeout=0.18, source=0, target=None, address=None):
         """Send a positive control concurrently. Observe replies on both sockets."""
         self.count += 1
         token = f"{self.index}-{self.count}"
@@ -128,14 +132,14 @@ class Peer:
             for which in [9001, port]:
                 tcp = which in (443, 444, 8443, 8444, 8445, 9010, 9011)
                 local = 0 if which == 9001 else source
-                key = version, which, local, remote
+                key = version, which, local, remote, address
                 if key not in self.clients:
                     sock = socket.socket(
                         family(version),
                         socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM,
                     )
                     sock.settimeout(timeout)
-                    sock.bind((endpoint(self.index, version), local))
+                    sock.bind((address or endpoint(self.index, version), local))
                     if tcp:
                         try:
                             sock.connect((remote, which))
@@ -172,6 +176,8 @@ class Peer:
         name, *args = json.loads(data)
         if name == "configure":
             result = self.configure()
+        elif name == "listen":
+            result = self.listen(*args)
         elif name == "probe":
             result = self.probe(*args)
         elif name == "delivery":
@@ -228,8 +234,14 @@ def probe(
     *,
     destination=None,
     delivered_port=None,
+    address=None,
+    expected_reply=None,
 ):
-    token, replies = ask(peers[origin], "probe", version, port, timeout, source, target)
+    stamp = time.monotonic_ns()
+    token, replies = ask(
+        peers[origin], "probe", version, port, timeout, source, target, address
+    )
+    expected_reply = expected if expected_reply is None else expected_reply
     destination = 1 - origin if destination is None else destination
     received_port = delivered_port or port
     delivered = ask(peers[destination], "delivery", token)
@@ -238,14 +250,22 @@ def probe(
             9001 in ports,
             ("simultaneous static control failed", direction, version, port),
         )
+        verdict = expected if direction == "request" else expected_reply
         require(
-            ((received_port if direction == "request" else port) in ports) == expected,
+            ((received_port if direction == "request" else port) in ports) == verdict,
             ("packet mismatch", origin, version, port, expected, direction, ports),
         )
     print(
         json.dumps(
             {
+                "sequence": token,
+                "start_ns": stamp,
+                "finish_ns": time.monotonic_ns(),
                 "initiator": origin,
+                "source": address or endpoint(origin, version),
+                "source_port": source,
+                "target": target or endpoint(destination, version),
+                "expected_reply": expected_reply,
                 "family": version,
                 "port": port,
                 "expected": expected,

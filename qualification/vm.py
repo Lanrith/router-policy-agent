@@ -22,6 +22,8 @@ SUITES = (
     "owner",
     "radius",
     "kernel",
+    "differential",
+    "retirement",
     "service",
     "translation",
     "tunnel",
