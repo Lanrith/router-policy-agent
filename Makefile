@@ -5,7 +5,7 @@ WORK ?= target/qualification
 SUITES ?= owner kernel service radius translation tunnel faults
 RPA_CASES ?= 65536
 
-.PHONY: build fmt check test lint security fuzz kernel integration capacity fixtures vm package help
+.PHONY: build fmt check test lint security fuzz kernel integration capacity catalogue review-lab fixtures vm package help
 ## build: Build the seven Rust commands for Linux
 build:
 	$(CARGO) build --locked --workspace --release
@@ -50,6 +50,15 @@ integration: kernel
 capacity:
 	$(CARGO) test --locked --release -p linux --test capacity t11_example -- --ignored --nocapture
 	python3 qualification/netlink.py --lanrith "$(LANRITH)" --capacity
+
+## catalogue: Print mandatory VM and lab cases and AC01 through AC19
+catalogue:
+	python3 -m qualification.acceptance catalogue
+
+## review-lab: Verify existing signed evidence without access to a router
+review-lab:
+	python3 -m qualification.acceptance verify "$(BUNDLE)" --public-key "$(LAB_PUBLIC_KEY)" \
+		--image "$(IMAGE)" --agent "$(AGENT_COMMIT)" --lanrith "$(LANRITH_COMMIT)"
 
 ## fixtures: Generate the isolated synthetic router configuration
 fixtures:

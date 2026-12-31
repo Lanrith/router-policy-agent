@@ -1,0 +1,278 @@
+"""Synthetic records only. Never publish test keys, measurements or approvals."""
+
+import hashlib
+import json
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from qualification import acceptance as gate
+from qualification import performance as p
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+
+
+def fixture(root):
+    def save(name, raw):
+        (root / name).write_bytes(raw)
+        return {"file": name, "sha256": digest(raw)}
+
+    image = root / "synthetic.img"
+    image.write_bytes(b"not a qualification image")
+    inventory = {
+        key: save(key + ".json", canonical({"synthetic": key}))
+        for key in gate.ENVIRONMENT
+    }
+    profile = {
+        "agent": "a" * 40,
+        "lanrith": "b" * 40,
+        "architecture": "amd64",
+        "isolated": True,
+        "inventory_sha256": digest(canonical(inventory)),
+        "image_sha256": digest(image.read_bytes()),
+        "warmup_ns": 2 * p.SECOND,
+        "timeline_sha256": digest(b"fixed workload"),
+        "sample_seconds": 60,
+        "withdrawal_ns": 2 * p.SECOND,
+        "recovery_seconds": 120,
+        "ceilings": dict.fromkeys(p.RESOURCES, 10000),
+        "ordinary_reserve": 1000,
+        "conntrack_capacity": 11000,
+        "recovered": {"queue_depth": 5, "transient_entries": 5},
+    }
+    fingerprint = digest(canonical(profile))
+    counts = dict.fromkeys(p.VIOLATIONS, 0)
+
+    def stage(name, start, finish):
+        records = {}
+        for key in gate.FILES:
+            raw = canonical({"synthetic": key})
+            if key == "skips":
+                raw = b"[]"
+            if key == "verdicts":
+                raw = canonical(
+                    {
+                        test: {
+                            case: {
+                                "observations": 1,
+                                "controls": 1,
+                                "failed_attempts": 0,
+                                "inconclusive": 0,
+                                "result": "pass",
+                                "evidence_ref": f"{name}/{test}/{case}",
+                            }
+                            for case in names.split()
+                        }
+                        for test, names in gate.CASES.items()
+                    }
+                )
+            records[key] = save(name + "_" + key + ".json", raw)
+        return {
+            "profile_sha256": fingerprint,
+            "start_ns": start,
+            "finish_ns": finish,
+            "evidence": records,
+            "violations": counts.copy(),
+        }
+
+    start = 10 * p.SECOND
+    runs = []
+    for i in range(6):
+        start += profile["warmup_ns"]
+        size = 1000 if i % 2 == 0 else 980
+        raw = bytearray()
+        for j in range(p.TRIAL_SECONDS):
+            tx = j * p.SECOND + i
+            # Exactly 1% outliers. The nearest-rank 99th percentile is
+            # the last sample *outside* this tail.
+            delay = 11 + i % 2 * p.MS + (50_000_000 if j % 100 == 0 else 0)
+            raw.extend(p.PACKET.pack(j + 1, tx, tx + delay, size))
+        runs.append(
+            dict(
+                mode="enforce" if i % 2 else "disabled",
+                pair=i // 2 + 1,
+                start_ns=start,
+                duration_ns=p.TRIAL_SECONDS * p.SECOND,
+                warmup_ns=profile["warmup_ns"],
+                violations=counts.copy(),
+                profile_sha256=fingerprint,
+                timeline_sha256=profile["timeline_sha256"],
+                sent=p.TRIAL_SECONDS,
+                received=p.TRIAL_SECONDS,
+                payload_bytes=size * p.TRIAL_SECONDS,
+                **save(f"capture_{i}.bin", raw),
+            )
+        )
+        start += p.TRIAL_SECONDS * p.SECOND
+    start += profile["warmup_ns"]
+    soak = bytearray()
+    for i in range(p.SOAK_SECONDS // 60):
+        resources = dict.fromkeys(p.RESOURCES, 1)
+        resources["queue_depth"] = 10 if i == 4 else 0
+        interval = {
+            "start_s": i * 60,
+            "sent": 50,
+            "received": 50,
+            "payload_bytes": 50000,
+            "p99_ns": 1000,
+            "max_withdrawal_ns": 2 * p.SECOND,
+            "resources": resources,
+            "violations": counts,
+            "provider_online": (i != 3),
+            "withdrawals": 1,
+            "session_changes": 1,
+            "rule_changes": 1,
+        }
+        soak.extend(canonical(interval) + b"\n")
+    runs.append(
+        dict(
+            mode="enforce",
+            pair=0,
+            start_ns=start,
+            duration_ns=p.SOAK_SECONDS * p.SECOND,
+            warmup_ns=profile["warmup_ns"],
+            profile_sha256=fingerprint,
+            **save("soak.jsonl", soak),
+        )
+    )
+    return {
+        "schema": 1,
+        "profile": profile,
+        "inventory": inventory,
+        "vm": stage("vm", 1, 2),
+        "isolated_lab": stage("lab", 3, start + p.SOAK_SECONDS * p.SECOND),
+        "runs": runs,
+        "approvals": dict.fromkeys(gate.catalogue()["criteria"], "pass"),
+    }
+
+
+class Acceptance(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "bundle"
+        self.root.mkdir()
+        self.data = fixture(self.root)
+
+    def review(self):
+        return gate.review(
+            self.root, self.data, self.root / "synthetic.img", "a" * 40, "b" * 40
+        )
+
+    def test_links_match_the_approved_specification(self):
+        specification = (
+            Path(__file__).resolve().parents[1] / "docs/policy-agent-specification.md"
+        )
+        rows = {}
+        for line in specification.read_text().splitlines():
+            if line.startswith("| AC"):
+                rows[line.split("|")[1].strip()] = re.findall(r"\[(T\d\d)\]", line)
+        self.assertEqual(rows, gate.catalogue()["criteria"])
+        section = specification.read_text().split("#### T12 ")[1].split("## 11.")[0]
+        self.assertEqual(
+            len(gate.CASES["T12"].split()),
+            len(re.findall(r"^\| ", section, re.MULTILINE)) - 2,
+        )
+
+    def test_exact_limits_and_nearest_rank(self):
+        measured = self.review()["performance"]
+        self.assertEqual(measured["pairs"][2]["disabled"]["p99_ns"], 11)
+        self.assertEqual(measured["pairs"][2]["enforce"]["p99_ns"], p.MS + 11)
+        self.assertEqual(measured["soak"]["provider_recoveries"], 1)
+        half = {
+            "measured_seconds": p.TRIAL_SECONDS,
+            "p99_ns": 55,
+            "payload_bits": 10**18,
+        }
+        with self.assertRaisesRegex(p.Blocked, "throughput"):
+            p.compare(half, dict(half, payload_bits=98 * 10**16 - 1))
+        with self.assertRaisesRegex(p.Blocked, "latency"):
+            p.compare(half, dict(half, p99_ns=56 + p.MS))
+
+    def test_wrong_mode_capture_loss_fingerprint_approvals_and_overlap(self):
+        runs = self.data["runs"]
+        for item, key, bad in [
+            (runs[1], "mode", "disabled"),
+            (runs[2], "start_ns", 100),
+            (runs[0], "timeline_sha256", "f" * 64),
+            (runs[0], "received", 1799),
+            (runs[0], "duration_ns", 1),
+            (runs[0], "profile_sha256", "d" * 64),
+            (runs[1], "sha256", runs[0]["sha256"]),
+            (runs[1], "warmup_ns", 0),
+            (self.data["approvals"], "AC19", "pending"),
+            (self.data["vm"], "finish_ns", 12),
+            (self.data["vm"]["violations"], "verdict_errors", 1),
+        ]:
+            original = item[key]
+            item[key] = bad
+            with self.subTest(key=key), self.assertRaises(p.Blocked):
+                self.review()
+            item[key] = original
+
+    def test_missed_withdrawal_sample_gap_limits_and_incomplete_recovery(self):
+        soak = self.data["runs"][-1]
+        path = self.root / soak["file"]
+        lines = path.read_bytes().splitlines()
+        for index, key, value in [
+            (0, "max_withdrawal_ns", 2 * p.SECOND + 1),
+            (4, "start_s", 5),
+            (5, "resources", dict.fromkeys(p.RESOURCES, 99999)),
+            (-1, "provider_online", False),
+            (5, "resources", dict.fromkeys(p.RESOURCES, 6)),
+        ]:
+            edited = lines.copy()
+            edited[index] = canonical(dict(json.loads(lines[index]), **{key: value}))
+            data = b"\n".join(edited) + b"\n"
+            path.write_bytes(data)
+            with self.subTest(key=key), self.assertRaises(p.Blocked):
+                p.soak(self.root, dict(soak, sha256=digest(data)), self.data["profile"])
+
+    def test_signatures_and_tampering(self):
+        public = self.root.parent / "test.pem"
+        private = self.root.parent / "temporary.key"
+        manifest = self.root / "manifest.json"
+        manifest.write_bytes(canonical(self.data))
+        for args in (
+            [
+                "genpkey",
+                "-algorithm",
+                "EC",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-out",
+                private,
+            ],
+            ["pkey", "-in", private, "-pubout", "-out", public],
+            [
+                "dgst",
+                "-sha256",
+                "-sign",
+                private,
+                "-out",
+                self.root / "manifest.sig",
+                manifest,
+            ],
+        ):
+            subprocess.run(["openssl", *args], check=True, capture_output=True)
+        self.assertEqual(gate.signed(self.root, public), self.data)
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        with self.assertRaisesRegex(p.Blocked, "signature"):
+            gate.signed(self.root, public)
+        with self.assertRaisesRegex(p.Blocked, "duplicate_field"):
+            p.decode(b'{"a":1,"a":2}')
+        (self.root / "capture_0.bin").write_bytes(b"")
+        with self.assertRaisesRegex(p.Blocked, "incomplete_capture"):
+            self.review()
+
+
+if __name__ == "__main__":
+    unittest.main()
