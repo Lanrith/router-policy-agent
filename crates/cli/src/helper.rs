@@ -45,6 +45,7 @@ fn route_record() -> std::result::Result<Routes, Error> {
     let bytes =
         files::read(Path::new(ROUTES), MAX_CONFIG, Some(0), true).map_err(|err| match err {
             files::Error::Unavailable => Error::RouteUnavailable,
+            files::Error::Replaced => Error::RouteReplaced,
             files::Error::Authority => Error::RouteAuthority,
             files::Error::Capacity => Error::RouteCapacity,
         })?;

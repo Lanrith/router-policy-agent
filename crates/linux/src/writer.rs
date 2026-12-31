@@ -107,6 +107,8 @@ pub enum Error {
     Layout,
     #[error("writer_route_unavailable")]
     RouteUnavailable,
+    #[error("writer_route_replaced")]
+    RouteReplaced,
     #[error("writer_route_authority")]
     RouteAuthority,
     #[error("writer_route_capacity")]
