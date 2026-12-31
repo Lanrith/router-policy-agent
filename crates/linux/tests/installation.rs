@@ -438,3 +438,69 @@ fn t05_route_clock_and_age_fail_separately_at_the_exact_guard_boundary() {
     };
     assert_eq!(validate(discontinuity), Err(Error::RouteClock));
 }
+
+#[test]
+fn t05_route_confirmation_preserves_the_original_guard_and_checks_all_fields() {
+    use linux::writer::Error;
+    use policy::timing::Clock;
+
+    let (site, routes, _) = fixture();
+    let profile = site.timing.validate(60_000).unwrap();
+    let at = |offset| Clock {
+        boot_ms: routes.sampled.boot_ms + offset,
+        utc_ms: routes.sampled.utc_ms + offset,
+    };
+    let refreshed = Routes {
+        sampled: at(100),
+        ..routes.clone()
+    };
+    assert_eq!(routes.confirm(refreshed.clone(), at(110), profile), Ok(()));
+    assert_eq!(
+        routes.confirm(refreshed.clone(), at(site.timing.withdrawal_ms), profile),
+        Err(Error::RouteAge)
+    );
+    assert_eq!(
+        routes.confirm(refreshed.clone(), at(99), profile),
+        Err(Error::RouteClock)
+    );
+    assert_eq!(
+        refreshed.confirm(routes.clone(), at(120), profile),
+        Err(Error::RouteClock)
+    );
+
+    for changed in [
+        Routes {
+            schema: 2,
+            ..refreshed.clone()
+        },
+        Routes {
+            unsupported_paths: refreshed.unsupported_paths + 1,
+            ..refreshed.clone()
+        },
+        Routes {
+            topology_generation: refreshed.topology_generation + 1,
+            ..refreshed.clone()
+        },
+        Routes {
+            generation: refreshed.generation + 1,
+            ..refreshed.clone()
+        },
+        Routes {
+            wan_online: !refreshed.wan_online,
+            ..refreshed.clone()
+        },
+        Routes {
+            routes: vec![],
+            ..refreshed.clone()
+        },
+        Routes {
+            interfaces: Default::default(),
+            ..refreshed
+        },
+    ] {
+        assert_eq!(
+            routes.confirm(changed, at(110), profile),
+            Err(Error::Generation)
+        );
+    }
+}

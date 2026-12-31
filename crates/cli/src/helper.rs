@@ -41,6 +41,20 @@ pub(crate) fn contract(site: &Installation) -> Result<Seal> {
     Ok(seal)
 }
 
+fn route_record() -> std::result::Result<Routes, Error> {
+    let bytes =
+        files::read(Path::new(ROUTES), MAX_CONFIG, Some(0), true).map_err(|err| match err {
+            files::Error::Unavailable => Error::RouteUnavailable,
+            files::Error::Authority => Error::RouteAuthority,
+            files::Error::Capacity => Error::RouteCapacity,
+        })?;
+    policy::strict::decode(&bytes, MAX_CONFIG).map_err(|err| match err {
+        policy::strict::Error::Size => Error::RouteCapacity,
+        policy::strict::Error::Syntax => Error::RouteSyntax,
+        policy::strict::Error::Shape => Error::RouteShape,
+    })
+}
+
 struct Proof {
     started: Clock,
     arm: Arm,
@@ -61,23 +75,15 @@ impl Proof {
         if !request.grants.is_empty() {
             occupancy::ensure_reserve()?;
         }
-        let current: Routes =
-            read(Path::new(ROUTES), MAX_CONFIG, Some(0), true).map_err(|_| Error::RouteRecord)?;
-        if current.generation != routes.generation
-            || current.delegations != routes.delegations
-            || current.interfaces != routes.interfaces
-            || current.routes != routes.routes
-            || current.mappings != routes.mappings
-            || current.wan_online != routes.wan_online
-            || current.topology_generation != request.revision.topology_generation
-        {
+        if routes.topology_generation != request.revision.topology_generation {
             return Err(Error::Generation);
         }
-        let physical = current
+        routes.confirm(route_record()?, clock::sample(), self.profile)?;
+        let physical = routes
             .interfaces
             .iter()
             .map(|(name, link)| (name, link.index));
-        let tunnels = current
+        let tunnels = routes
             .mappings
             .iter()
             .map(|mapping| (&mapping.interface, mapping.index));
@@ -160,7 +166,7 @@ fn operation(
         Request::Inspect {} => backend.inspect()?,
         Request::Withdraw {} => backend.clear()?,
         Request::Publish(update) => {
-            let routes = read(Path::new(ROUTES), MAX_CONFIG, Some(0), true)?;
+            let routes = route_record()?;
             backend.publish(
                 &update,
                 &routes,

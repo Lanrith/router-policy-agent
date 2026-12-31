@@ -105,8 +105,16 @@ pub enum Error {
     Program,
     #[error("writer_layout")]
     Layout,
-    #[error("writer_route_record")]
-    RouteRecord,
+    #[error("writer_route_unavailable")]
+    RouteUnavailable,
+    #[error("writer_route_authority")]
+    RouteAuthority,
+    #[error("writer_route_capacity")]
+    RouteCapacity,
+    #[error("writer_route_syntax")]
+    RouteSyntax,
+    #[error("writer_route_shape")]
+    RouteShape,
     #[error("writer_route_clock")]
     RouteClock,
     #[error("writer_route_age")]

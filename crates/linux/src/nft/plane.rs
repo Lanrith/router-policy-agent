@@ -72,6 +72,27 @@ pub struct Routes {
 }
 
 impl Routes {
+    /// Accept an independent owner refresh only if it confirms the entire
+    /// staged projection. A newer sample cannot extend this transaction.
+    pub fn confirm(&self, mut current: Self, now: Clock, profile: Profile) -> Result<()> {
+        current
+            .sampled
+            .check(self.sampled, profile)
+            .map_err(|_| Error::RouteClock)?;
+        now.check(current.sampled, profile)
+            .map_err(|_| Error::RouteClock)?;
+        now.check(self.sampled, profile)
+            .map_err(|_| Error::RouteClock)?;
+        if now.boot_ms - self.sampled.boot_ms >= profile.timing().withdrawal_ms {
+            return Err(Error::RouteAge);
+        }
+        current.sampled = self.sampled;
+        if current != *self {
+            return Err(Error::Generation);
+        }
+        Ok(())
+    }
+
     pub fn validate(
         &self,
         site: &Installation,
