@@ -112,7 +112,7 @@ fn sample(t: u64) -> Collection {
             epoch: "journal".into(),
             cursor: t,
             chain: digest(&t.to_be_bytes()),
-            retired: BTreeSet::new(),
+            retired: Default::default(),
         },
         bindings: vec![Binding {
             device_key: "camera".into(),

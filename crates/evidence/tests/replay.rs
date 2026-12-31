@@ -674,3 +674,31 @@ fn t04_t07_delegated_subnet_requires_both_the_configured_id_and_an_exact_host() 
         assert!(config.resolve(&[lease.clone()]).is_err());
     }
 }
+
+#[test]
+fn t04_local_retirement_stays_bounded_beyond_the_dedup_window() {
+    let mut stream = replay(0);
+    let id = |cursor| format!("{cursor:016x}{:032x}", 42);
+    let count = MAX_EVENTS as u64 + 100;
+    for cursor in 1..=count {
+        let admission = login(&id(cursor), Source::Upstream);
+        stream
+            .apply(&frame(cursor, 1, Event::Admission(admission)), now(1))
+            .unwrap();
+    }
+    let current = stream.checkpoint().unwrap();
+    assert!(current.retired.valid(current.cursor));
+    assert!(current.retired.contains(&id(1)));
+    assert!(current.retired.contains(&id(count - 1)));
+    assert!(!current.retired.contains(&id(count)));
+    assert!(serde_json::to_vec(&current).unwrap().len() < 256);
+    let old = frame(count + 1, 1, Event::Start(report(&id(1), 1, 0)));
+    assert_eq!(stream.apply(&old, now(1)), Ok(Outcome::Uncorrelated));
+    let replayed = frame(
+        count + 2,
+        1,
+        Event::Admission(login(&id(1), Source::Upstream)),
+    );
+    assert_eq!(stream.apply(&replayed, now(1)), Err(Error::Malformed));
+    assert!(stream.checkpoint().is_err());
+}

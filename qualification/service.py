@@ -16,7 +16,7 @@ from qualification.network import endpoint, mac, probe, require, run, topology
 
 DIRECTORY = "/run/router-policy-reconcile/directory.sock"
 STATUS = "/run/router-policy-reconcile/status.sock"
-ID = "2" * 32
+ID = f"{1:016x}" + "2" * 32
 SESSION = "4a1f"
 RULE = {
     "id": "monitor",
@@ -128,7 +128,7 @@ def begin(emit, sequence):
     emit(
         "admission",
         dict(
-            id=ID,
+            id=ID[16:],
             mac=mac(0),
             device_key=mac(0),
             attachment="camera",

@@ -188,7 +188,7 @@ fn observation(site: &Installation, records: &Records, now: Clock) -> Collection
             epoch: "epoch".into(),
             cursor: 2 * MAX_DEVICES as u64,
             chain: digest(b"log"),
-            retired: BTreeSet::new(),
+            retired: Default::default(),
         },
     }
 }

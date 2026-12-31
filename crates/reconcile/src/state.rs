@@ -62,7 +62,7 @@ impl History {
             || self.ownership.len() > 65_536
             || self.retired_journals.len() > 4096
             || self.journal.as_ref().is_some_and(|j| {
-                j.retired.len() > 65_536 || self.retired_journals.contains(&j.epoch)
+                !j.retired.valid(j.cursor) || self.retired_journals.contains(&j.epoch)
             })
         {
             return Err(Error::Corrupt);

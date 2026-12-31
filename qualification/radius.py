@@ -333,6 +333,10 @@ def account(policy, accepted):
             f"Event-Timestamp = {sent}\nAcct-Delay-Time = 0\n"
             "Framed-IP-Address = 192.168.22.42\nFramed-IPv6-Address = fd20::42\n"
         )
+        if kind == "Stop":
+            # Only the two session references and authenticated NAS matter.
+            # Even duplicated optional observations cannot hide a valid Stop.
+            fields += "Event-Timestamp = 1\nAcct-Delay-Time = 86401\n"
         reply = send(policy, fields, kind="acct")
         require(reply.startswith("Accounting-Response"), "accounting blocked")
         record = journal()[-1]

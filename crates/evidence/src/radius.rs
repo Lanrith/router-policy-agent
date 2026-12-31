@@ -2,8 +2,10 @@
 //! provenance in service operation. Replay itself has no I/O or ambient clock.
 mod journal;
 mod recent;
+mod retirement;
 pub use journal::{Authority, Journal, JournalError, Position};
 pub use recent::{MAX_RECENT, Reading, Recent};
+pub use retirement::Retirements;
 
 use crate::{Mac, digest, identifier};
 use policy::timing::{Clock, Observation, accounting_time};
@@ -147,7 +149,7 @@ pub struct Checkpoint {
     pub epoch: String,
     pub cursor: u64,
     pub chain: String,
-    pub retired: BTreeSet<String>,
+    pub retired: Retirements,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -237,7 +239,7 @@ impl Replay {
             chain: digest(epoch.as_bytes()),
             epoch,
             cursor: 0,
-            retired: BTreeSet::new(),
+            retired: Retirements::default(),
         };
         Ok(Self {
             allowed,
@@ -329,7 +331,7 @@ impl Replay {
         if frame.cursor != self.checkpoint.cursor + 1 {
             return Err(Error::Gap);
         }
-        if self.checkpoint.retired.len() >= MAX_EVENTS {
+        if self.checkpoint.retired.full() {
             return Err(Error::Capacity);
         }
         let nas = &frame.nas_id;
@@ -389,6 +391,12 @@ impl Replay {
                 Outcome::Withdrawn
             }
         };
+        if !matches!(&frame.event, Event::Admission(login)
+            if login.accepted && self.admissions.contains_key(&login.id)
+            && retirement::issuance(&login.id) == Some(frame.cursor))
+        {
+            self.checkpoint.retired.close(frame.cursor);
+        }
         if !same_session || !matches!(outcome, Outcome::Observed | Outcome::Duplicate) {
             self.changed = frame.cursor;
         }
@@ -410,7 +418,7 @@ impl Replay {
     fn retire(&mut self, id: &str) {
         self.sessions.remove(id);
         self.admissions.remove(id);
-        self.checkpoint.retired.insert(id.to_owned());
+        self.checkpoint.retired.insert(id);
     }
 
     fn retire_matching(&mut self, predicate: impl Fn(&Decision) -> bool) {
@@ -426,7 +434,7 @@ impl Replay {
     }
 
     fn admit(&mut self, frame: &Frame, login: &Admission, now: Clock) -> Result<Outcome, Error> {
-        if !login.valid() {
+        if !login.valid() || retirement::issuance(&login.id).is_some_and(|n| n != frame.cursor) {
             return Err(Error::Malformed);
         }
         if !login.accepted {

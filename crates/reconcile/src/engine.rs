@@ -153,7 +153,9 @@ fn validate_binding(site: &Installation, binding: &Binding, checkpoint: &Checkpo
                 && p.attachment == binding.attachment
                 && p.networks.contains(&link.network)
         })
-        && !checkpoint.retired.contains(&binding.admission_id)
+        && checkpoint
+            .retired
+            .permits(&binding.admission_id, checkpoint.cursor)
         && binding.generation > 0
         && (4..=5).contains(&binding.observations.len())
         && [
@@ -346,8 +348,7 @@ impl Engine {
             || !identifier(&checkpoint.epoch)
             || !crate::config::is_digest(&checkpoint.chain)
             || self.history.retired_journals.contains(&checkpoint.epoch)
-            || checkpoint.retired.len() > 65_536
-            || !checkpoint.retired.iter().all(|id| identifier(id))
+            || !checkpoint.retired.valid(checkpoint.cursor)
             || self.history.journal.as_ref().is_some_and(|last| {
                 checkpoint.epoch == last.epoch
                     && (checkpoint.cursor < last.cursor

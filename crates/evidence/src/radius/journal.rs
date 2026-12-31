@@ -6,6 +6,7 @@ use crate::identifier;
 use policy::{strict, timing::Clock};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -62,7 +63,7 @@ impl Authority {
             .read_to_end(&mut data)
             .map_err(|_| JournalError::Io)?;
         let origin: Self = strict::decode(&data, 16_384).map_err(|_| JournalError::Origin)?;
-        if origin.schema != 3
+        if origin.schema != 4
             || origin.boot != boot
             || origin.unit != "freeradius.service"
             || !identifier(&origin.epoch)
@@ -230,6 +231,8 @@ pub struct Journal {
     origin: Authority,
     offset: u64,
     segment: u64,
+    prefix: Sha256,
+    prefix_start: u64,
     replay: Replay,
     previous: Option<Checkpoint>,
     validated: bool,
@@ -275,6 +278,8 @@ impl Journal {
             replay,
             offset: 0,
             segment: 0,
+            prefix: Sha256::new(),
+            prefix_start: 0,
             previous,
             validated: false,
         })
@@ -327,11 +332,14 @@ impl Journal {
                 self.replay.checkpoint.chain = crate::digest(
                     format!("{}:loss:{cursor}", self.replay.checkpoint.chain).as_bytes(),
                 );
+                self.replay.checkpoint.retired.fence_through(cursor);
                 self.replay.checkpoint.cursor = cursor;
             }
             self.replay.changed = cursor;
             self.segment = target;
             self.offset = end;
+            // No positive evidence refers to the skipped portion.
+            self.prefix_start = end;
             self.validated = true;
             return Ok(&self.replay);
         }
@@ -349,6 +357,8 @@ impl Journal {
             }
             self.segment = target;
             self.offset = 0;
+            self.prefix = Sha256::new();
+            self.prefix_start = 0;
         }
         self.consume(&events, end, now)?;
         if self.replay.checkpoint()?.cursor != cursor || self.previous.is_some() {
@@ -362,6 +372,25 @@ impl Journal {
         if self.offset > end || end > MAX_BYTES {
             return Err(JournalError::Progress);
         }
+        // The producer may append while we read, but may not replace a
+        // previously committed byte, even at the same cursor and length.
+        // Never hold the receipt lock while hashing or decoding records.
+        if self.offset > self.prefix_start {
+            let mut observed = Sha256::new();
+            let mut block = [0_u8; 16 * 1024];
+            let mut at = self.prefix_start;
+            while at < self.offset {
+                let count = block.len().min((self.offset - at) as usize);
+                events
+                    .read_exact_at(&mut block[..count], at)
+                    .map_err(|_| JournalError::Io)?;
+                observed.update(&block[..count]);
+                at += count as u64;
+            }
+            if observed.finalize() != self.prefix.clone().finalize() {
+                return Err(JournalError::Progress);
+            }
+        }
         let mut data = vec![0u8; (end - self.offset) as usize];
         events
             .read_exact_at(&mut data, self.offset)
@@ -374,7 +403,13 @@ impl Journal {
             if entry.cursor != self.replay.checkpoint()?.cursor + 1 {
                 return Err(JournalError::Progress);
             }
+            if let super::Event::Admission(login) = &entry.event
+                && super::retirement::issuance(&login.id) != Some(entry.cursor)
+            {
+                return Err(JournalError::Record);
+            }
             self.replay.apply(&entry, now)?;
+            self.prefix.update(line);
             self.offset += line.len() as u64;
             self.compare_previous()?;
         }
@@ -443,7 +478,7 @@ mod tests {
         let events = put("events", payload.as_bytes());
         let progress = put("progress", format!("1 {}\n", payload.len()).as_bytes());
         let origin = Authority {
-            schema: 3,
+            schema: 4,
             ready_inode: put("ready", b"OK\n").ino(),
             alternate_inode: put("alternate", b"").ino(),
             boot: "boot".into(),
@@ -481,6 +516,15 @@ mod tests {
         let mut warm = Journal::at(path, "boot", uid, 0, Some(checkpoint.clone())).unwrap();
         warm.read(path, uid, now).unwrap();
         assert_eq!(*warm.checkpoint().unwrap(), checkpoint);
+        let rewritten = payload.replace("1000", "1001");
+        assert_ne!(payload, rewritten);
+        put("events", rewritten.as_bytes());
+        assert!(matches!(
+            warm.read(path, uid, now),
+            Err(JournalError::Progress)
+        ));
+        assert!(warm.checkpoint().is_err());
+        put("events", payload.as_bytes());
         let mut corrupt = checkpoint;
         corrupt.chain = "wrong".into();
         assert!(
