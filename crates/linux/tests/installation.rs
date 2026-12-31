@@ -199,3 +199,47 @@ fn authority_rejects_overlapping_routes_and_untrusted_updates() {
     request.grants[0].peer = Peer::Network("unmapped".into());
     assert!(request.validate(&site, profile, None, now).is_err());
 }
+
+#[test]
+fn t02_fuzz_expansion_is_a_disjoint_union_on_range_boundaries() {
+    use linux::nft::plane::Plane;
+    let (_, routes, mut update) = fixture();
+    let mut seed = 0x09cafe_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (seed >> 48) as u16
+    };
+    for _ in 0..256 {
+        let mut ports = std::collections::BTreeSet::new();
+        let mut edges = BTreeSet::new();
+        update.grants.clear();
+        for _ in 0..1 + next() % 48 {
+            let lo = 1 + next() % 256;
+            let hi = lo + next() % 16;
+            ports.extend(lo..=hi);
+            edges.insert(lo);
+            edges.insert(hi + 1);
+            let mut item = grant();
+            item.service = Service::Tcp(vec![Interval {
+                from: lo.try_into().unwrap(),
+                to: hi.try_into().unwrap(),
+            }]);
+            update.grants.push(item);
+        }
+        let mut token = DYNAMIC;
+        let now = clock::sample();
+        let projected = Plane::project(&update, &routes, now, None, || {
+            token += 1;
+            Ok(token)
+        })
+        .unwrap();
+        let expected = edges.iter().filter(|x| ports.contains(*x)).count();
+        assert_eq!(projected.count(), expected);
+        update.grants.reverse();
+        let again = Plane::project(&update, &routes, now, Some(&projected), || {
+            panic!("continuous region lost")
+        })
+        .unwrap();
+        assert_eq!(again.count(), expected);
+    }
+}

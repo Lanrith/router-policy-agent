@@ -121,7 +121,13 @@ def archive(target, entries):
     dirs = {"dev", "proc", "sys", "run", "tmp", "var", "work"}
     for name in entries:
         path = PurePosixPath(name)
-        if path.is_absolute() or ".." in path.parts:
+        if (
+            path.is_absolute()
+            or ".." in path.parts
+            or str(path) != name
+            or name in {".", "TRAILER!!!", "dev/console"}
+            or "\0" in name
+        ):
             raise ValueError("Invalid guest path")
         dirs.update(str(p) for p in path.parents if str(p) != ".")
     with (
@@ -249,6 +255,11 @@ def overlay(args):
 
 def execute(args):
     work = args.work
+    work.mkdir(parents=True, exist_ok=True)
+    # Invalidate a prior successful receipt even if preparation or QEMU times out.
+    (work / f"{args.suite}.result.json").write_text(
+        json.dumps({"suite": args.suite, "result": "incomplete"}) + "\n"
+    )
     inputs = prepare(args)
     inputs["files"] = overlay(args)
     inputs["suite"] = args.suite

@@ -2,7 +2,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: ['cmd/**', 'internal/**', 'go.mod', 'go.sum', '.go-version', 'security/**', '.github/toolchains.json', 'packaging/**', '.github/workflows/**', 'VERSION']
+    paths: ['crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'Makefile', 'qualification/**', 'examples/**', 'security/**', '.github/toolchains.json', 'packaging/**', '.github/workflows/**', 'VERSION']
   workflow_dispatch:
 permissions:
   contents: read

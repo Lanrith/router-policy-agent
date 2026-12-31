@@ -1,103 +1,68 @@
-GO ?= go
-CONTAINER ?= docker
-KERNEL_TEST_IMAGE ?= router-policy-agent-kernel-test:local
-VERSION ?= dev
-LDFLAGS = -X github.com/lanrith/router-policy-agent/internal/cli.Version=$(VERSION)
+CARGO ?= cargo
+LANRITH ?= ../lanrith-rust
+VERSION ?= $(shell cat VERSION)
+WORK ?= target/qualification
+SUITES ?= kernel service radius translation
+RPA_CASES ?= 65536
 
-.PHONY: build test integration kernel kernel-service vet fmt fuzz lint security check help
-
-## build: Build available command-line tools
+.PHONY: build fmt check test lint security fuzz kernel integration fixtures vm package help
+## build: Build the seven Rust commands for Linux
 build:
-	$(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/ ./cmd/...
+	$(CARGO) build --locked --workspace --release
 
-## test: Run unit tests, race detection and coverage
-test:
-	$(GO) test -race -coverprofile=coverage.out ./...
-
-## integration: Run native Linux IPC tests (cross-UID case requires isolated root)
-integration:
-	$(GO) test -race -shuffle=on -count=1 -tags integration -coverprofile=coverage.out ./...
-
-## kernel: Qualify nftables updates and routed packet fields in an isolated disposable container
-kernel:
-	$(CONTAINER) build --file packaging/Containerfile.kernel --tag $(KERNEL_TEST_IMAGE) .
-	$(CONTAINER) run --rm --network none --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW \
-		--sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-		--security-opt no-new-privileges \
-		--env ROUTER_POLICY_KERNEL_TEST=isolated \
-		--env ROUTER_POLICY_REQUIRE_HEADER_TEST \
-		--mount type=bind,src="$(CURDIR)",dst=/workspace,readonly \
-		--workdir /workspace $(KERNEL_TEST_IMAGE) \
-		go test -race -shuffle=on -count=1 -tags integration,kernel ./internal/firewall
-	$(CONTAINER) run --rm --network none --cap-drop ALL --cap-add NET_ADMIN \
-		--security-opt no-new-privileges --env LANRITH_TUN_ISOLATION_TEST=isolated \
-		--mount type=bind,src="$(CURDIR)",dst=/workspace,readonly \
-		--workdir /workspace $(KERNEL_TEST_IMAGE) \
-		go test -race -count=1 -tags integration -run '^TestConntrackOwnershipIsolation$$' ./internal/tunpolicy
-	# Give the deliberately seeded conntrack regression its own namespace.
-	$(CONTAINER) run --rm --network none --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW \
-		--sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-		--security-opt no-new-privileges \
-		--env ROUTER_POLICY_KERNEL_TEST=isolated \
-		--env ROUTER_POLICY_REQUIRE_HEADER_TEST \
-		--mount type=bind,src="$(CURDIR)",dst=/workspace,readonly \
-		--workdir /workspace $(KERNEL_TEST_IMAGE) \
-		go test -race -count=1 -tags integration,kernel,conntrackreplay \
-		-run '^TestKernelNamedNAT46OrderedWirePolicyAfterTransport$$' ./internal/firewall
-
-## kernel-service: Qualify non-root IPC, durable state and actual native firewall lifecycle
-kernel-service:
-	$(CONTAINER) build --file packaging/Containerfile.kernel --tag $(KERNEL_TEST_IMAGE) .
-	$(CONTAINER) run --rm --network none --cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SETUID \
-		--sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-		--security-opt no-new-privileges \
-		--env ROUTER_POLICY_KERNEL_TEST=isolated \
-		--mount type=bind,src="$(CURDIR)",dst=/workspace,readonly \
-		--workdir /workspace $(KERNEL_TEST_IMAGE) \
-		go test -race -shuffle=on -count=1 -tags integration,kernel,servicekernel \
-		-run '^TestKernelGuardedService' ./internal/firewall
-
-## vet: Run Go static checks
-vet:
-	$(GO) vet ./...
-
-## fmt: Format Go source
+## fmt: Format Rust
 fmt:
-	gofmt -w cmd internal
+	$(CARGO) fmt --all
 
-## fuzz: Exercise policy, protocol, LDAP framing, durable-state and writer-generation fuzz properties
-fuzz:
-	$(GO) test ./internal/strictjson -run '^$$' -fuzz FuzzDecode -fuzztime 10s
-	$(GO) test ./internal/directory -run '^$$' -fuzz '^FuzzFrameReader$$' -fuzztime 10s
-	$(GO) test ./internal/reader -run '^$$' -fuzz '^FuzzReaderConfig$$' -fuzztime 10s
-	$(GO) test ./internal/policy -run '^$$' -fuzz FuzzParseGroup -fuzztime 10s
-	$(GO) test ./internal/policy -run '^$$' -fuzz FuzzResolve -fuzztime 10s
-	$(GO) test ./internal/state -run '^$$' -fuzz FuzzDecode -fuzztime 10s
-	$(GO) test ./internal/ipc -run '^$$' -fuzz FuzzRequest -fuzztime 10s
-	$(GO) test ./internal/ipc -run '^$$' -fuzz FuzzFrame -fuzztime 10s
-	$(GO) test ./internal/ipc -run '^$$' -fuzz FuzzStatus -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz FuzzBatch -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz FuzzInventory -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz FuzzGuardInspection -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz '^FuzzWriterGeneration$$' -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz '^FuzzGenerationTransition$$' -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz '^FuzzReviewedRuleset$$' -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz '^FuzzPinnedProfile$$' -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz '^FuzzHelperConfig$$' -fuzztime 10s
-	$(GO) test ./internal/firewall -run '^$$' -fuzz '^FuzzKernelUTC$$' -fuzztime 10s
-	$(GO) test ./internal/agent -run '^$$' -fuzz FuzzClock -fuzztime 10s
-
-## check: Run tests and static checks
-check: test vet
-
-## lint: Run the pinned golangci-lint tool (install instructions in CI workflow)
+## lint: Enforce pinned Rust formatting and warnings
 lint:
-	golangci-lint run --build-tags integration,kernel,servicekernel ./...
+	$(CARGO) fmt --all --check
+	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings
 
-## security: Scan reachable dependencies (install instructions in CI workflow)
+## test: Run deterministic tests without network or elevated privileges
+test:
+	$(CARGO) test --locked --workspace
+	python3 -m unittest discover -s qualification -p 'test_*.py'
+
+## fuzz: Mutate policy, IPC, state, journal, provider, evidence and expansion inputs
+fuzz:
+	RPA_CASES=$(RPA_CASES) $(CARGO) test --locked --workspace --release t02_fuzz -- --nocapture
+
+## check: Check sources, service tests, mutation tests and maintenance provenance
+check: lint test fuzz
+	python3 packaging/check-maintenance.py
+
+## security: Verify the complete dependency graph and collect license notices
 security:
-	govulncheck ./...
+	mkdir -p target
+	$(CARGO) audit --json --deny warnings > target/rustsec.json
+	python3 packaging/collect-notices.py --output target/THIRD-PARTY-NOTICES
 
-## help: List targets
+## kernel: Prove kernel generation fencing inside a fresh network namespace
+kernel:
+	python3 qualification/netlink.py
+
+## integration: Qualify publication against the paired Lanrith compiler
+integration: kernel
+	python3 qualification/netlink.py --lanrith "$(LANRITH)"
+
+## fixtures: Generate the isolated synthetic router configuration
+fixtures:
+	python3 qualification/fixtures.py --lanrith "$(LANRITH)" --output "$(WORK)/fixtures"
+
+## vm: Run offline QEMU guests with a digest-pinned Debian base
+vm: build fixtures
+	@test -n "$(BASE)" && test -n "$(BASE_SHA256)"
+	@set -e; for suite in $(SUITES); do \
+		python3 qualification/vm.py --base "$(BASE)" --base-sha256 "$(BASE_SHA256)" \
+			--work "$(WORK)/$$suite" --suite "$$suite" --fixtures "$(WORK)/fixtures" \
+			--binaries target/release; \
+	done
+
+## package: Stage audited Debian components in a new directory
+package: check security
+	python3 packaging/release.py --version "$(VERSION)" --output dist/release
+
+## help: List build and qualification targets
 help:
 	@sed -n 's/^## //p' Makefile
