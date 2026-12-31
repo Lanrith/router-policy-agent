@@ -286,6 +286,9 @@ impl Element {
             return Err(Error::ElementTimeout);
         }
         data.add(4, &timeout.to_be_bytes())?;
+        // An equal nominal timeout is a no-op on a duplicate insert.
+        // Set the actual remaining lifetime explicitly for lease renewals.
+        data.add(5, &timeout.to_be_bytes())?;
         Ok(data)
     }
 }

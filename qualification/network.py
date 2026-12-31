@@ -56,7 +56,7 @@ def family(version):
 class Peer:
     def __init__(self, index):
         self.index = index
-        self.responses = {}
+        self.datagrams = {}
         self.clients = {}
         self.accepted = {}
         self.history = []
@@ -97,13 +97,15 @@ class Peer:
             sock.bind((address, port))
             if tcp:
                 sock.listen(16)
+            else:
+                self.datagrams[version, port] = sock
             self.selector.register(
                 sock, selectors.EVENT_READ, self.accept if tcp else self.echo
             )
         return True
 
     def echo(self, sock):
-        data, addr = sock.recvfrom(1024)
+        data, addr = sock.recvfrom(8192)
         self.history.append((sock.getsockname()[1], data.decode()))
         sock.sendto(data, addr)
 
@@ -201,6 +203,10 @@ class Peer:
                 ).returncode
                 == 0
             )
+        elif name == "transport":
+            from transports import exercise
+
+            result = exercise(self, *args)
         elif name == "ip":
             result = ip(*args)
         else:
