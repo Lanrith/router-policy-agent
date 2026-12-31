@@ -78,7 +78,7 @@ pub struct Incomplete;
 fn summary(grant: &Contribution) -> Value {
     json!({
         "group":grant.provenance.group_id, "revision":grant.provenance.revision,
-        "rule":grant.provenance.rule_id, "episode":grant.provenance.episode,
+        "rule":grant.provenance.rule_id, "episode":digest(&serde_json::to_vec(&grant.provenance.episode).expect("typed evidence")),
         "service":grant.rule.service(), "direction":grant.rule.direction(),
         "peer":grant.rule.peer(), "expires_ms":grant.deadline.utc_ms()
     })

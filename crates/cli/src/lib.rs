@@ -75,6 +75,10 @@ pub fn read<T: DeserializeOwned>(
 }
 
 pub fn config() -> Result<Config> {
+    if matches!(std::fs::symlink_metadata(CONFIG), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+    {
+        return Ok(Config::default());
+    }
     let config: Config = read(Path::new(CONFIG), MAX_CONFIG, Some(0), false)?;
     config.validate()?;
     Ok(config)

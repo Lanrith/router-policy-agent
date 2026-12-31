@@ -36,6 +36,8 @@ pub struct History {
     pub directory: Option<Watermark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal: Option<Checkpoint>,
+    #[serde(default)]
+    pub retired_journals: std::collections::BTreeSet<String>,
     pub ownership: BTreeMap<String, OwnershipFloor>,
 }
 
@@ -50,6 +52,7 @@ impl History {
             directory: None,
             journal: None,
             ownership: BTreeMap::new(),
+            retired_journals: Default::default(),
         }
     }
 
@@ -57,10 +60,10 @@ impl History {
         if self.schema != 1
             || self.writer_epoch == 0
             || self.ownership.len() > 65_536
-            || self
-                .journal
-                .as_ref()
-                .is_some_and(|j| j.retired.len() > 65_536 || j.cursor > 65_536)
+            || self.retired_journals.len() > 4096
+            || self.journal.as_ref().is_some_and(|j| {
+                j.retired.len() > 65_536 || self.retired_journals.contains(&j.epoch)
+            })
         {
             return Err(Error::Corrupt);
         }

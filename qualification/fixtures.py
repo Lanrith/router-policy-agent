@@ -2,6 +2,7 @@
 """Stage synthetic owner intent using the paired Lanrith compiler."""
 
 import argparse
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -46,6 +47,45 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     radius(args.lanrith, args.output)
+    from lanrith.compiler import render
     from lanrith.compiler.firewall.additive import extension
+    from tests.support.policy.additive import site
+
+    for name, contents in render.render(site()).items():
+        if (
+            name.startswith(
+                (
+                    "etc/router-policy-agent/",
+                    "usr/share/lanrith/policy-",
+                    "usr/lib/systemd/system/router-policy-",
+                    "usr/lib/sysusers.d/85-lanrith-additive",
+                )
+            )
+            or name == "etc/nftables.conf"
+        ):
+            target = args.output / "site" / name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            target.write_text(contents)
 
     (args.output / "extension.nft").write_text(extension(["lan0", "lan1"]))
+
+    (args.output / "nat.nft").write_text(extension(["lan0", "lan1", "lan2"]))
+
+    relays = [
+        {
+            "kind": "nat64",
+            "interface": "nat64",
+            "prefix": "fd64::/96",
+            "ipv4": "10.128.0.2",
+            "ipv6": "fd00:1::2",
+        },
+        {
+            "kind": "nat46",
+            "interface": "nat46",
+            "prefix": "fd46::/96",
+            "ipv4": "10.129.0.2",
+            "ipv6": "fd00:2::2",
+        },
+    ]
+    (args.output / "tunnel.nft").write_text(extension(["lan0", "lan1"], relays))
+    (args.output / "relays.json").write_text(json.dumps(relays))

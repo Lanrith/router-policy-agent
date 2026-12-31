@@ -14,6 +14,7 @@ use crate::{
 use policy::timing::{Clock, Profile};
 use reconcile::{config::Installation, engine::Revision};
 
+const WINDOWS: [Role; 2] = [Role::Window(Table::Inet), Role::Window(Table::Egress)];
 const GATES: [Role; 2] = [Role::Gate(Table::Inet), Role::Gate(Table::Egress)];
 
 fn advance(before: u32, transaction: Transaction) -> Result<u32> {
@@ -64,7 +65,7 @@ pub fn withdraw(seal: &Seal) -> Result<Readback> {
     let expected = seal.inspect()?;
     let mut transaction = Transaction::new(expected)?;
     for bank in [Bank::A, Bank::B] {
-        for role in GATES {
+        for role in GATES.into_iter().chain(WINDOWS) {
             transaction.clear(bank, role)?;
         }
     }
@@ -94,7 +95,7 @@ impl Active {
     fn inspect(&self, margin: u64) -> Result<Readback> {
         ensure(self.generation)?;
         let mut remaining_ms = u64::MAX;
-        for role in GATES.into_iter().chain([Role::Revision]) {
+        for role in GATES.into_iter().chain(WINDOWS).chain([Role::Revision]) {
             let start = clock::boot_ms();
             let entries = role.dump(self.bank)?;
             let end = clock::boot_ms();
@@ -134,10 +135,44 @@ impl Active {
         })
     }
 
+    // Always arm the inactive bank. Neither gate is reachable yet.
+    // A late scheduling wakeup before the actual send is detected from
+    // kernel readback, before an activation could expose the bank.
+    fn arm(&mut self, margin: u64) -> Result<()> {
+        let mut tx = Transaction::new(self.generation)?;
+        for role in GATES.into_iter().chain(WINDOWS) {
+            tx.clear(self.bank, role)?;
+        }
+        for role in WINDOWS {
+            tx.insert(
+                self.bank,
+                role,
+                &[Element::plain(vec![0; 4], self.until)],
+                margin,
+            )?;
+        }
+        self.generation = advance(self.generation, tx)?;
+        for role in WINDOWS {
+            let start = clock::boot_ms();
+            let proof = role.dump(self.bank)?;
+            let [entry] = proof.as_slice() else {
+                return Err(Error::Guard);
+            };
+            if entry.key != [0; 4]
+                || !valid_duration(self.until, entry.until, start, clock::boot_ms(), margin)
+            {
+                return Err(Error::Guard);
+            }
+        }
+        ensure(self.generation)
+    }
+
     fn stage(&mut self, margin: u64) -> Result<()> {
         let mut clear = Transaction::new(self.generation)?;
         for role in ROLES {
-            clear.clear(self.bank, role)?;
+            if !matches!(role, Role::Window(_)) {
+                clear.clear(self.bank, role)?;
+            }
         }
         // A completely empty inactive bank may produce an empty batch.
         let after = clear.commit()?;
@@ -195,6 +230,7 @@ pub struct Backend {
     profile: Profile,
     last: Option<Revision>,
     current: Option<Active>,
+    spare: Option<(Bank, Manifest)>,
 }
 
 impl Backend {
@@ -205,6 +241,7 @@ impl Backend {
             site,
             profile,
             current: None,
+            spare: None,
             last: None,
         })
     }
@@ -217,6 +254,7 @@ impl Backend {
     }
     pub fn clear(&mut self) -> Result<Readback> {
         self.current = None;
+        self.spare = None;
         withdraw(&self.seal)
     }
     pub fn publish(
@@ -239,12 +277,11 @@ impl Backend {
         let prior = prior.filter(|active| active.until > now.boot_ms + 2 * margin);
         let plane = Plane::project(request, routes, now, prior.map(|a| &a.plane), issue)?;
         let manifest = plane.manifest()?;
-        let unchanged = prior.is_some_and(|active| active.manifest == manifest);
-        let bank = if unchanged {
-            prior.ok_or(Error::Verification)?.bank
-        } else {
-            self.current.as_ref().map_or(Bank::A, |a| a.bank.other())
-        };
+        let bank = self.current.as_ref().map_or(Bank::A, |a| a.bank.other());
+        let unchanged = self
+            .spare
+            .take()
+            .is_some_and(|(saved, items)| saved == bank && items == manifest);
         let until = self
             .profile
             .guard(request.anchor)
@@ -258,6 +295,10 @@ impl Backend {
             plane,
             manifest,
         };
+        next.arm(margin)?;
+        // Check pending negative evidence after the independent kernel
+        // window is armed and again after any expensive staging.
+        check()?;
         if unchanged {
             next.manifest.verify(bank, margin)?
         } else {
@@ -276,7 +317,10 @@ impl Backend {
         next.activate(margin)?;
         let inspected = next.inspect(margin)?;
         check()?;
-        self.current = Some(next);
+        self.spare = self
+            .current
+            .replace(next)
+            .map(|old| (old.bank, old.manifest));
         Ok(inspected)
     }
 }

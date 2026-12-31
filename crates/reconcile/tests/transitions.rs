@@ -399,3 +399,74 @@ fn t07_hairpin_real_destination_and_every_static_veto() {
         Verdict::Fallback(Refusal::Path)
     );
 }
+
+#[test]
+fn t04_t08_journal_origin_change_withdraws_and_fences_earlier_epochs() {
+    let mut engine = engine(5);
+    let first = prepared(&mut engine, 1, vec![valid()]);
+    engine.finish(first, at(1), None).unwrap();
+    let mut next = sample(2);
+    next.checkpoint.epoch = "replacement".into();
+    next.checkpoint.cursor = 0;
+    engine.collect(next, at(2)).unwrap();
+    let revoked = engine.prepare(at(2)).unwrap();
+    assert!(revoked.desired.is_empty());
+    engine.finish(revoked, at(2), None).unwrap();
+    assert!(engine.current().is_empty());
+    let mut new = sample(3);
+    new.checkpoint.epoch = "replacement".into();
+    new.bindings[0].generation = 2;
+    new.bindings[0].admission_id = "new".into();
+    new.bindings[0].observations[0].observed_ms = at(3).utc_ms;
+    engine.collect(new, at(3)).unwrap();
+    assert_eq!(engine.prepare(at(3)).unwrap().desired.len(), 1);
+    assert_eq!(engine.collect(sample(4), at(4)), Err(Error::Collection));
+}
+
+#[test]
+fn t08_durable_ack_before_first_read_and_no_write_on_identical_refresh() {
+    let root = std::env::temp_dir().join(format!("policy-reservation-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    Store::initialize(&root, 23).unwrap();
+    let mut site = site(10);
+    site.migration = Some(reconcile::config::Migration {
+        previous_image: digest(b"previous"),
+        preview_sha256: digest(b"preview"),
+        approved_owner_revision: site.owner_revision.clone(),
+    });
+    let config = Config {
+        schema: 1,
+        mode: Mode::Enforce,
+        installation: Some(site),
+    };
+    let start =
+        |t| Engine::start(config.clone(), at(t), Some(Store::resume(&root).unwrap())).unwrap();
+    let mut owner = start(0);
+    owner.collect(sample(1), at(1)).unwrap();
+    assert!(matches!(owner.prepare(at(1)), Err(Error::Waiting)));
+    drop(owner);
+    let mut owner = start(2);
+    assert_eq!(owner.history().journal.as_ref().unwrap().cursor, 1);
+    assert!(owner.current().is_empty());
+    owner.directory(snapshot(3, vec![valid()]), at(3)).unwrap();
+    let mut fresh = sample(4);
+    fresh.bindings[0].observations[0].observed_ms = at(4).utc_ms;
+    owner.collect(fresh.clone(), at(4)).unwrap();
+    let one = owner.prepare(at(4)).unwrap();
+    let revision = one.revision;
+    owner.finish(one, at(4), Some(revision)).unwrap();
+    let bytes = fs::read(root.join("state")).unwrap();
+    fresh.anchor = at(5);
+    fresh.facts_sequence = 5;
+    owner.collect(fresh, at(5)).unwrap();
+    let two = owner.prepare(at(5)).unwrap();
+    assert_eq!(revision.generation + 1, two.revision.generation);
+    assert_eq!(bytes, fs::read(root.join("state")).unwrap());
+    drop(owner);
+    let restarted = start(6);
+    assert!(restarted.history().generation > two.revision.generation);
+    assert!(restarted.current().is_empty());
+    drop(restarted);
+    fs::remove_dir_all(root).unwrap();
+}

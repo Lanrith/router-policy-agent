@@ -16,6 +16,7 @@ use std::{
 
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_LINE: usize = 8192;
+const SEGMENT: u64 = 8192;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -44,8 +45,10 @@ pub struct Authority {
     pub unit: String,
     pub service_uid: u32,
     pub evidence_gid: u32,
+    pub records_gid: u32,
     pub device: u64,
     pub events_inode: u64,
+    pub alternate_inode: u64,
     pub progress_inode: u64,
     pub clients: BTreeSet<String>,
 }
@@ -58,13 +61,15 @@ impl Authority {
             .read_to_end(&mut data)
             .map_err(|_| JournalError::Io)?;
         let origin: Self = strict::decode(&data, 16_384).map_err(|_| JournalError::Origin)?;
-        if origin.schema != 1
+        if origin.schema != 2
             || origin.boot != boot
             || origin.unit != "freeradius.service"
             || !identifier(&origin.epoch)
             || origin.service_uid == 0
             || origin.evidence_gid == 0
+            || origin.records_gid == 0
             || origin.events_inode == origin.progress_inode
+            || [origin.events_inode, origin.progress_inode].contains(&origin.alternate_inode)
         {
             return Err(JournalError::Origin);
         }
@@ -124,15 +129,82 @@ fn high_water(mut file: &File) -> Result<(u64, u64), JournalError> {
         .ok_or(JournalError::Progress)?;
     let cursor = cursor.parse().map_err(|_| JournalError::Progress)?;
     let length = length.parse().map_err(|_| JournalError::Progress)?;
-    if length > MAX_BYTES || cursor > super::MAX_EVENTS as u64 {
+    if length > MAX_BYTES || (cursor == 0) != (length == 0) {
         return Err(JournalError::Progress);
     }
     Ok((cursor, length))
 }
 
+fn account(path: &str, name: &str, id: u32) -> Result<bool, JournalError> {
+    let raw = std::fs::read_to_string(path).map_err(|_| JournalError::Origin)?;
+    let mut found = false;
+    for line in raw.lines() {
+        let mut fields = line.split(':');
+        let label = fields.next().ok_or(JournalError::Origin)?;
+        let number = fields
+            .nth(1)
+            .ok_or(JournalError::Origin)?
+            .parse::<u32>()
+            .map_err(|_| JournalError::Origin)?;
+        if label == name || number == id {
+            if found || label != name || number != id {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// A read-only commit fence. The writer can compare the current receipt
+/// number without being allowed to open either accounting segment.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    pub epoch: String,
+    pub cursor: u64,
+}
+
+impl From<&Checkpoint> for Position {
+    fn from(value: &Checkpoint) -> Self {
+        Self {
+            epoch: value.epoch.clone(),
+            cursor: value.cursor,
+        }
+    }
+}
+
+impl Position {
+    pub fn verify(&self, path: &Path) -> Result<(), JournalError> {
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|_| JournalError::Origin)?;
+        let dir = directory(path, 0)?;
+        let auth = Authority::read(&dir, boot.trim(), 0)?;
+        if auth.epoch != self.epoch
+            || auth.records_gid == auth.evidence_gid
+            || !account("/etc/passwd", "freerad", auth.service_uid)?
+            || !account("/etc/group", "lanrith-evidence", auth.evidence_gid)?
+        {
+            return Err(JournalError::Origin);
+        }
+        let progress = regular(
+            &dir,
+            "progress",
+            auth.service_uid,
+            Some((auth.evidence_gid, auth.device, auth.progress_inode)),
+        )?;
+        flock(&progress, FlockOperation::NonBlockingLockShared).map_err(|_| JournalError::Busy)?;
+        if high_water(&progress)?.0 != self.cursor {
+            return Err(JournalError::Progress);
+        }
+        Ok(())
+    }
+}
+
 pub struct Journal {
     origin: Authority,
     offset: u64,
+    segment: u64,
     replay: Replay,
     previous: Option<Checkpoint>,
     validated: bool,
@@ -146,7 +218,21 @@ impl Journal {
     ) -> Result<Self, JournalError> {
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
             .map_err(|_| JournalError::Origin)?;
-        Self::at(path, boot.trim(), 0, restart_ms, previous)
+        let journal = Self::at(path, boot.trim(), 0, restart_ms, previous)?;
+        // Independent service-account registry check. The numeric UID alone
+        // in an otherwise well-formed origin is not a service credential.
+        if journal.origin.records_gid == journal.origin.evidence_gid
+            || !account("/etc/group", "lanrith-records", journal.origin.records_gid)?
+            || !account("/etc/passwd", "freerad", journal.origin.service_uid)?
+            || !account(
+                "/etc/group",
+                "lanrith-evidence",
+                journal.origin.evidence_gid,
+            )?
+        {
+            return Err(JournalError::Origin);
+        }
+        Ok(journal)
     }
 
     fn at(
@@ -157,17 +243,13 @@ impl Journal {
         previous: Option<Checkpoint>,
     ) -> Result<Self, JournalError> {
         let origin = Authority::read(&directory(path, owner)?, boot, owner)?;
-        if previous
-            .as_ref()
-            .is_some_and(|checkpoint| checkpoint.epoch != origin.epoch)
-        {
-            return Err(JournalError::Rotation);
-        }
+        let previous = previous.filter(|checkpoint| checkpoint.epoch == origin.epoch);
         let replay = Replay::new(origin.epoch.clone(), origin.clients.clone(), restart_ms)?;
         Ok(Self {
             origin,
             replay,
             offset: 0,
+            segment: 0,
             previous,
             validated: false,
         })
@@ -184,28 +266,76 @@ impl Journal {
         if Authority::read(&dir, &auth.boot, owner)? != *auth {
             return Err(JournalError::Rotation);
         }
-        let owned = |key, inode| {
-            regular(
-                &dir,
-                key,
-                auth.service_uid,
-                Some((auth.evidence_gid, auth.device, inode)),
-            )
-        };
-        let progress = owned("progress", auth.progress_inode)?;
+        let owned =
+            |key, inode, gid| regular(&dir, key, auth.service_uid, Some((gid, auth.device, inode)));
+        let progress = owned("progress", auth.progress_inode, auth.evidence_gid)?;
         flock(&progress, FlockOperation::NonBlockingLockShared).map_err(|_| JournalError::Busy)?;
         let (cursor, end) = high_water(&progress)?;
-        let events = owned("events", auth.events_inode)?;
+        let slot = |segment: u64| {
+            if segment.is_multiple_of(2) {
+                owned("events", auth.events_inode, auth.records_gid)
+            } else {
+                owned("alternate", auth.alternate_inode, auth.records_gid)
+            }
+        };
+        let target = cursor.saturating_sub(1) / SEGMENT;
+        let events = slot(target)?;
         if events.metadata().map_err(|_| JournalError::Io)?.len() != end
-            || self.offset > end
             || self.replay.checkpoint()?.cursor > cursor
             || self.previous.as_ref().is_some_and(|p| p.cursor > cursor)
+            || target < self.segment
         {
             return Err(JournalError::Progress);
         }
-        // The committed prefix is append-only. Never hold the producer's
-        // lock during parsing, persistence, policy work or socket I/O.
+        if target > self.segment + 1 {
+            if self.replay.checkpoint()?.cursor != 0 {
+                return Err(JournalError::Rotation);
+            }
+            // More than the two complete pinned segments have passed. We
+            // cannot prove a new Start from the tail. Fence the whole epoch
+            // at its authenticated head, preserve prior retirement history
+            // and accept only future decisions and reports.
+            if let Some(previous) = self.previous.take() {
+                self.replay.checkpoint = previous;
+            }
+            if self.replay.checkpoint.cursor < cursor {
+                self.replay.checkpoint.chain = crate::digest(
+                    format!("{}:loss:{cursor}", self.replay.checkpoint.chain).as_bytes(),
+                );
+                self.replay.checkpoint.cursor = cursor;
+            }
+            self.segment = target;
+            self.offset = end;
+            self.validated = true;
+            return Ok(&self.replay);
+        }
+        let previous = if self.segment != target {
+            Some(slot(self.segment)?)
+        } else {
+            None
+        };
         drop(progress);
+        if let Some(prior) = previous {
+            let length = prior.metadata().map_err(|_| JournalError::Io)?.len();
+            self.consume(&prior, length, now)?;
+            if self.replay.checkpoint()?.cursor != target * SEGMENT {
+                return Err(JournalError::Progress);
+            }
+            self.segment = target;
+            self.offset = 0;
+        }
+        self.consume(&events, end, now)?;
+        if self.replay.checkpoint()?.cursor != cursor || self.previous.is_some() {
+            return Err(JournalError::Progress);
+        }
+        self.validated = true;
+        Ok(&self.replay)
+    }
+
+    fn consume(&mut self, events: &File, end: u64, now: Clock) -> Result<(), JournalError> {
+        if self.offset > end || end > MAX_BYTES {
+            return Err(JournalError::Progress);
+        }
         let mut data = vec![0u8; (end - self.offset) as usize];
         events
             .read_exact_at(&mut data, self.offset)
@@ -222,11 +352,7 @@ impl Journal {
             self.offset += line.len() as u64;
             self.compare_previous()?;
         }
-        if self.replay.checkpoint()?.cursor != cursor || self.previous.is_some() {
-            return Err(JournalError::Progress);
-        }
-        self.validated = true;
-        Ok(&self.replay)
+        Ok(())
     }
 
     fn compare_previous(&mut self) -> Result<(), JournalError> {
@@ -291,19 +417,21 @@ mod tests {
         let events = put("events", payload.as_bytes());
         let progress = put("progress", format!("1 {}\n", payload.len()).as_bytes());
         let origin = Authority {
-            schema: 1,
+            schema: 2,
+            alternate_inode: put("alternate", b"").ino(),
             boot: "boot".into(),
             epoch: "instance-1".into(),
             unit: "freeradius.service".into(),
             service_uid: uid.max(1),
             evidence_gid: gid.max(1),
+            records_gid: gid.max(1),
             device: events.dev(),
             events_inode: events.ino(),
             progress_inode: progress.ino(),
             clients: BTreeSet::from(["ap".into()]),
         };
         if uid == 0 {
-            for file in ["events", "progress"] {
+            for file in ["events", "alternate", "progress"] {
                 rustix::fs::chown(
                     path.join(file),
                     Some(rustix::process::Uid::from_raw(1)),
@@ -334,6 +462,47 @@ mod tests {
                 .read(path, uid, now)
                 .is_err()
         );
+        // The reader can cross a segment boundary even when its last
+        // cursor was in the middle of the previous segment.
+        let encode = |first, last| {
+            let mut bytes = Vec::new();
+            for cursor in first..=last {
+                serde_json::to_writer(
+                    &mut bytes,
+                    &Frame {
+                        cursor,
+                        ..frame.clone()
+                    },
+                )
+                .unwrap();
+                bytes.push(b'\n');
+            }
+            bytes
+        };
+        let publish = |name, first, last| {
+            let bytes = encode(first, last);
+            put(name, &bytes);
+            put("progress", format!("{last} {}\n", bytes.len()).as_bytes());
+        };
+        publish("events", 1, SEGMENT);
+        publish("alternate", SEGMENT + 1, 2 * SEGMENT);
+        journal.read(path, uid, now).unwrap();
+        assert_eq!(journal.checkpoint().unwrap().cursor, 2 * SEGMENT);
+        let prior = journal.checkpoint().unwrap().clone();
+        publish("events", 2 * SEGMENT + 1, 2 * SEGMENT + 1);
+        journal.read(path, uid, now).unwrap();
+        assert_eq!(journal.checkpoint().unwrap().cursor, 2 * SEGMENT + 1);
+        assert!(matches!(
+            warm.read(path, uid, now),
+            Err(JournalError::Rotation)
+        ));
+        let mut recovery = Journal::at(path, "boot", uid, 0, Some(prior)).unwrap();
+        let replay = recovery.read(path, uid, now).unwrap();
+        assert_eq!(replay.checkpoint().unwrap().cursor, 2 * SEGMENT + 1);
+        assert_eq!(replay.sessions().count(), 0);
+        publish("events", 2 * SEGMENT + 1, 2 * SEGMENT + 2);
+        recovery.read(path, uid, now).unwrap();
+        assert_eq!(recovery.checkpoint().unwrap().cursor, 2 * SEGMENT + 2);
         put("progress", b"1 0\n");
         assert!(matches!(
             journal.read(path, uid, now),

@@ -16,8 +16,8 @@ use tokio::time::{Instant, sleep_until};
 use zeroize::Zeroizing;
 
 const MAPPING: &str = "/etc/router-policy-agent/reader-v1.json";
-const CA: &str = "/etc/router-policy-agent/reader/ca.pem";
-const PASSWORD: &str = "/etc/router-policy-agent/reader/bind-password";
+const CA: &str = "/run/credentials/router-policy-reader.service/ca.pem";
+const PASSWORD: &str = "/run/credentials/router-policy-reader.service/bind-password";
 
 /// Fetch complete read-only snapshots from a pinned LDAP provider.
 #[derive(Parser)]
@@ -72,7 +72,7 @@ async fn refresh(site: &Installation, profile: Profile, server: u32) -> Result<(
         &config,
         Path::new(CA),
         Path::new(PASSWORD),
-        Some(0),
+        Some(rustix::process::geteuid().as_raw()),
         anchor.utc_ms,
     )
     .await?;

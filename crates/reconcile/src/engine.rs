@@ -171,6 +171,7 @@ pub struct Engine {
     profile: Profile,
     store: Option<Store>,
     history: History,
+    reserved_until: u64,
     fence: u64,
     fresh_after: Clock,
     clock: Clock,
@@ -205,6 +206,7 @@ impl Engine {
             site,
             profile,
             store,
+            reserved_until: history.generation,
             history,
             fence: 0,
             fresh_after: now,
@@ -235,6 +237,26 @@ impl Engine {
         if self.failed {
             return Err(Error::History);
         }
+        Ok(())
+    }
+
+    // Reserve a generation interval together with any changed negative
+    // evidence. A crash consumes the unused tail. A guard refresh with
+    // identical inputs incurs no synchronous writes.
+    fn persist(&mut self) -> Result<(), Error> {
+        let Some(store) = &mut self.store else {
+            return Ok(());
+        };
+        self.failed = true;
+        let mut state = self.history.clone();
+        state.generation = self
+            .reserved_until
+            .max(state.generation)
+            .checked_add(1024)
+            .ok_or(Error::History)?;
+        store.persist(&state).map_err(|_| Error::History)?;
+        self.reserved_until = state.generation;
+        self.failed = false;
         Ok(())
     }
 
@@ -278,7 +300,10 @@ impl Engine {
             return Err(Error::Directory);
         }
         self.advance()?;
-        self.history.directory = Some(snapshot.watermark().clone());
+        if self.history.directory.as_ref() != Some(snapshot.watermark()) {
+            self.history.directory = Some(snapshot.watermark().clone());
+            self.persist()?;
+        }
         self.directory = Some(snapshot);
         Ok(())
     }
@@ -286,6 +311,7 @@ impl Engine {
     pub fn disconnect(&mut self) -> Result<(), Error> {
         self.advance()?;
         self.collection = None;
+        self.previous.clear();
         Ok(())
     }
 
@@ -302,14 +328,22 @@ impl Engine {
             || batch.anchor.boot_ms < self.fresh_after.boot_ms
             || now.check(batch.anchor, self.profile).is_err()
             || self.profile.guard(batch.anchor).remaining(now) == 0
-            || last.is_some_and(|last| last.anchor.boot_ms >= batch.anchor.boot_ms)
+            || last.is_some_and(|last| {
+                last.anchor.boot_ms > batch.anchor.boot_ms
+                    || (last.anchor.boot_ms == batch.anchor.boot_ms
+                        && last.checkpoint.epoch == checkpoint.epoch
+                        && last.checkpoint.cursor >= checkpoint.cursor)
+            })
             || !identifier(&checkpoint.epoch)
             || !crate::config::is_digest(&checkpoint.chain)
+            || self.history.retired_journals.contains(&checkpoint.epoch)
+            || checkpoint.retired.len() > 65_536
+            || !checkpoint.retired.iter().all(|id| identifier(id))
             || self.history.journal.as_ref().is_some_and(|last| {
-                checkpoint.epoch != last.epoch
-                    || checkpoint.cursor < last.cursor
-                    || (checkpoint.cursor == last.cursor && checkpoint != last)
-                    || !last.retired.is_subset(&checkpoint.retired)
+                checkpoint.epoch == last.epoch
+                    && (checkpoint.cursor < last.cursor
+                        || (checkpoint.cursor == last.cursor && checkpoint != last)
+                        || !last.retired.is_subset(&checkpoint.retired))
             })
             || !batch
                 .bindings
@@ -318,18 +352,37 @@ impl Engine {
         {
             return Err(Error::Collection);
         }
+        let mut history = self.history.clone();
+        if let Some(previous) = &history.journal
+            && previous.epoch != checkpoint.epoch
+        {
+            // The collector authenticated a new FreeRADIUS origin. Consume
+            // its first snapshot only as a withdrawal. Even an old origin
+            // with a higher cursor cannot become current again.
+            if history.retired_journals.len() >= 4096 {
+                return Err(Error::History);
+            }
+            history.retired_journals.insert(previous.epoch.clone());
+            batch.bindings.clear();
+            self.fresh_after = now;
+        }
         // The collector also requires a current confirmation. This independent
         // barrier covers a restarted reconciler with a still-running collector.
         batch
             .bindings
             .retain(|b| b.observations[0].observed_ms >= self.fresh_after.utc_ms);
-        let mut history = self.history.clone();
         self.replacements
             .extend(update_ownership(&mut history, &mut batch.bindings)?);
         history.topology_generation = batch.topology_generation;
         history.facts_sequence = batch.facts_sequence;
         history.journal = Some(batch.checkpoint.clone());
+        let changed = self.history.topology_generation != history.topology_generation
+            || self.history.ownership != history.ownership
+            || self.history.journal != history.journal;
         self.history = history;
+        if changed {
+            self.persist()?;
+        }
         self.collection = Some(batch);
         Ok(())
     }
@@ -357,11 +410,8 @@ impl Engine {
             .generation
             .checked_add(1)
             .ok_or(Error::History)?;
-        if let Some(store) = &mut self.store
-            && store.persist(&self.history).is_err()
-        {
-            self.failed = true;
-            return Err(Error::History);
+        if self.history.generation > self.reserved_until {
+            self.persist()?;
         }
         Ok(Proposal {
             fence: self.fence,
@@ -411,7 +461,11 @@ impl Engine {
             self.previous.clear();
             return Err(Error::Verification);
         }
-        self.previous = proposal.desired;
+        self.previous = if proposal.replacements.is_empty() {
+            proposal.desired
+        } else {
+            proposal.surviving().cloned().collect()
+        };
         self.replacements.clear();
         Ok(())
     }

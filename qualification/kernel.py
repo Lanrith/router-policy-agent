@@ -1,5 +1,6 @@
 """Exercise the real writer and owner extension on routed synthetic Ethernet."""
 
+import grp
 import json
 import os
 import pwd
@@ -7,6 +8,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,7 +16,7 @@ from pathlib import Path
 from qualification.network import ask, endpoint, mac, probe, require, run, topology
 
 PREFIX = "/usr/bin/router-policy-"
-STORE = Path("/var/lib/lanrith/policy-v3")
+STORE = Path("/var/lib/router-policy-v3")
 CONF = Path("/etc/router-policy-agent")
 DATA = Path("/run/lanrith-policy")
 SOCK = "/run/router-policy-helper/writer.sock"
@@ -59,14 +61,14 @@ def save(path, item, gid=None, uid=0):
 
 
 def link(index):
-    return dict(
-        network=LINKS[index],
-        interface=LINKS[index],
-        parent=LINKS[index],
-        routing_domain=0,
-        incarnation=1,
-        vlan=0,
-    )
+    return {
+        "network": LINKS[index],
+        "interface": LINKS[index],
+        "parent": LINKS[index],
+        "routing_domain": 0,
+        "incarnation": 1,
+        "vlan": 0,
+    }
 
 
 def prefix(index, version):
@@ -74,58 +76,62 @@ def prefix(index, version):
 
 
 def site():
-    return dict(
-        owner_revision=OWNER,
-        issuer="testing",
-        directory_authority="b" * 64,
-        nas_interval_ms=60000,
-        capacity=1024,
-        migration=dict(
-            previous_image="c" * 64,
-            preview_sha256="d" * 64,
-            approved_owner_revision=OWNER,
-        ),
-        topology=dict(
-            schema=1,
-            generation=1,
-            networks=[
-                dict(link=link(i), prefixes=[prefix(i, 4), prefix(i, 6)])
+    return {
+        "owner_revision": OWNER,
+        "issuer": "testing",
+        "directory_authority": "b" * 64,
+        "nas_interval_ms": 60000,
+        "capacity": 1024,
+        "migration": {
+            "previous_image": "c" * 64,
+            "preview_sha256": "d" * 64,
+            "approved_owner_revision": OWNER,
+        },
+        "topology": {
+            "schema": 1,
+            "generation": 1,
+            "networks": [
+                {"link": link(i), "prefixes": [prefix(i, 4), prefix(i, 6)]}
                 for i in range(2)
             ],
-            ports=[dict(nas_id="wired-switch", attachment="camera", networks=["lan0"])],
-        ),
-    )
+            "ports": [
+                {"nas_id": "wired-switch", "attachment": "camera", "networks": ["lan0"]}
+            ],
+        },
+    }
 
 
-def refresh():
+def refresh(project=None):
     sample = now()
     save(
         DATA / "clock.json",
-        dict(
-            schema=1,
-            boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            synchronized=True,
-            uncertainty_ms=10,
-            sampled=sample,
-        ),
+        {
+            "schema": 1,
+            "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "synchronized": True,
+            "uncertainty_ms": 10,
+            "sampled": sample,
+        },
     )
-    routes = dict(
-        schema=1,
-        topology_generation=1,
-        generation=1,
-        sampled=sample,
-        wan_online=False,
-        unsupported_paths=0,
-        interfaces={
-            name: dict(index=socket.if_nametoindex(name), incarnation=1)
+    routes = {
+        "schema": 1,
+        "topology_generation": 1,
+        "generation": 1,
+        "sampled": sample,
+        "wan_online": False,
+        "unsupported_paths": 0,
+        "interfaces": {
+            name: {"index": socket.if_nametoindex(name), "incarnation": 1}
             for name in LINKS
         },
-        routes=[
+        "routes": [
             dict(interface=name, prefix=prefix(i, v), **{"class": {"network": name}})
             for i, name in enumerate(LINKS)
             for v in (4, 6)
         ],
-    )
+    }
+    if project is not None:
+        project(routes)
     save(DATA / "routes.json", routes, GROUP)
     return sample
 
@@ -156,7 +162,17 @@ def args(role, *commands):
         "setpriv",
         "--reuid=" + str(USERS[role]),
         "--regid=" + str(GROUP),
-        "--groups=747" if role == "collector" else "--clear-groups",
+        "--groups="
+        + ",".join(
+            str(grp.getgrnam(name).gr_gid)
+            for name in (
+                ["lanrith-evidence", "lanrith-records"]
+                if role == "collector"
+                else ["lanrith-evidence"]
+            )
+        )
+        if role in ("helper", "collector")
+        else "--clear-groups",
         "--inh-caps=" + caps,
         "--ambient-caps=" + caps,
         "--bounding-set=" + caps,
@@ -165,8 +181,16 @@ def args(role, *commands):
     ]
 
 
-def provision(config, extension="/work/extension.nft", base=BASE):
+def provision(config, extension="/work/extension.nft", base=BASE, interfaces=LINKS):
     prepare_accounts()
+    sys.path.insert(0, "/work/usr/lib/lanrith")
+    from lanrith.runtime.radius import journal
+
+    for group, gid in (("lanrith-evidence", 747), ("lanrith-records", 748)):
+        if group + ":" not in Path("/etc/group").read_text():
+            with Path("/etc/group").open("a") as groups:
+                groups.write(f"{group}:x:{gid}:\n")
+    journal.bootstrap({"clients": [{"name": "wired-switch"}]})
     save(CONF / "agent-v1.json", config)
     rules = Path("/etc/nftables.conf")
     rules.write_text(base)
@@ -191,10 +215,7 @@ def provision(config, extension="/work/extension.nft", base=BASE):
             *inputs,
             "--kernel-sha256",
             fingerprint,
-            "--interface",
-            "lan0",
-            "--interface",
-            "lan1",
+            *(arg for name in interfaces for arg in ("--interface", name)),
         )
     )
     save(CONF / "profile-v1.json", contract)
@@ -222,11 +243,18 @@ def initialize():
 
 @contextmanager
 def daemon(role, action, ready=None):
+    def stamp():
+        if not ready or not Path(ready).is_socket():
+            return None
+        info = Path(ready).stat()
+        return info.st_ino, info.st_ctime_ns
+
+    previous = stamp()
     process = subprocess.Popen(args(role, action))
     try:
         if ready:
             end = time.monotonic() + 8
-            while not Path(ready).is_socket():
+            while stamp() in (None, previous):
                 require(
                     process.poll() is None and time.monotonic() < end,
                     ("failed start", role),
@@ -270,33 +298,51 @@ def grant(
     index=0, version=4, direction="from_device", service=None, peer=None, episode="e"
 ):
     sample = now()
-    return dict(
-        endpoint=dict(
-            address=endpoint(index, version),
-            location={
-                "network": dict(
-                    link=link(index), prefix=prefix(index, version), mac=mac(index)
-                )
+    return {
+        "endpoint": {
+            "address": endpoint(index, version),
+            "location": {
+                "network": {
+                    "link": link(index),
+                    "prefix": prefix(index, version),
+                    "mac": mac(index),
+                }
             },
-        ),
-        direction=direction,
-        episode=episode * 64,
-        peer=peer or {"network": LINKS[1 - index]},
-        service=service or {"udp": [{"from": 9000, "to": 9004}]},
-        expires_ms=sample["utc_ms"] + 60000,
-        expires_boot_ms=sample["boot_ms"] + 60000,
-    )
+        },
+        "direction": direction,
+        "episode": episode * 64,
+        "peer": peer or {"network": LINKS[1 - index]},
+        "service": service or {"udp": [{"from": 9000, "to": 9004}]},
+        "expires_ms": sample["utc_ms"] + 60000,
+        "expires_boot_ms": sample["boot_ms"] + 60000,
+    }
 
 
-def publish(generation, grants):
-    sample = refresh()
-    update = dict(
-        schema=1,
-        owner_revision=OWNER,
-        revision=dict(writer_epoch=1, generation=generation, topology_generation=1),
-        anchor=sample,
-        grants=grants,
-    )
+def proposal(generation, grants, project=None):
+    sample = refresh(project)
+    update = {
+        "schema": 1,
+        "owner_revision": OWNER,
+        "revision": {
+            "writer_epoch": 1,
+            "generation": generation,
+            "topology_generation": 1,
+        },
+        "anchor": sample,
+        "position": {
+            "epoch": json.loads(Path("/run/lanrith-radius/origin.json").read_bytes())[
+                "epoch"
+            ],
+            "cursor": int(Path("/run/lanrith-radius/progress").read_text().split()[0]),
+        },
+        "grants": grants,
+    }
+    return update
+
+
+def publish(generation, grants, project=None):
+    update = proposal(generation, grants, project)
+    sample = update["anchor"]
     result = request(SOCK, {"publish": update}, USERS["reconcile"])
     require(
         result.get("outcome") == "verified"
@@ -308,7 +354,7 @@ def publish(generation, grants):
 
 def main():
     with topology() as peers:
-        provision(dict(schema=1, mode="enforce", installation=site()))
+        provision({"schema": 1, "mode": "enforce", "installation": site()})
         initialize()
         probe(peers, 0, 4, 9000, False)
         with daemon("helper", "serve", SOCK):

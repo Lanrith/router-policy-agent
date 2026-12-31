@@ -62,10 +62,11 @@ impl Config {
             || self.endpoint.ip().is_unspecified()
             || self.endpoint.ip().is_multicast()
             || ServerName::try_from(self.server_name.as_str()).is_err()
-            || !self
-                .server_name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.'))
+            || (self.server_name.parse::<std::net::IpAddr>().is_err()
+                && !self
+                    .server_name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')))
             || !identifier(&self.bind_dn)
             || !identifier(&self.issuer)
             || !identifier(&self.qualification)
@@ -81,14 +82,8 @@ impl Config {
     pub fn authority(&self) -> Result<String, Error> {
         // Changing the server, provider or mapping requires an explicit
         // rebootstrap. Credential and certificate rotations are independent.
-        let identity = (
-            &self.issuer,
-            self.provider,
-            self.endpoint,
-            &self.server_name,
-            &self.mapping,
-            &self.qualification,
-        );
+        // Map keys are sorted recursively for cross-language profile checks.
+        let identity = serde_json::to_value(self).map_err(|_| Error::Schema)?;
         Ok(digest(
             &serde_json::to_vec(&identity).map_err(|_| Error::Schema)?,
         ))

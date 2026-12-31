@@ -17,7 +17,16 @@ import tarfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITES = ("selfcheck", "radius", "kernel", "service", "translation")
+SUITES = (
+    "selfcheck",
+    "owner",
+    "radius",
+    "kernel",
+    "service",
+    "translation",
+    "tunnel",
+    "faults",
+)
 TOOLS = set(
     [
         "python3",
@@ -90,6 +99,7 @@ FILES = {
     "etc/host.conf",
     "usr/libexec/coreutils/libstdbuf.so",
     "etc/ssl/openssl.cnf",
+    "usr/lib/lanrith/tayga-internal",
 }
 TREES = (
     "usr/lib/x86_64-linux-gnu/",

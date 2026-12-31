@@ -92,6 +92,7 @@ fn fixture() -> (Installation, Routes, Publish) {
         migration: None,
     };
     let routes = Routes {
+        mappings: Vec::new(),
         schema: 1,
         topology_generation: 1,
         generation: 1,
@@ -110,6 +111,10 @@ fn fixture() -> (Installation, Routes, Publish) {
             topology_generation: 1,
         },
         anchor: now,
+        position: evidence::radius::Position {
+            epoch: "test-epoch".into(),
+            cursor: 1,
+        },
         grants: vec![grant()],
     };
     (site, routes, request)

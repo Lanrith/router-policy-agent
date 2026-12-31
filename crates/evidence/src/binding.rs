@@ -1,5 +1,6 @@
 //! Join independently collected attachment and address observations with
 //! a live upstream session. No DHCP, ARP or NDP probes are generated.
+pub mod sample;
 use crate::{
     Mac, identifier,
     radius::{Replay, Session},

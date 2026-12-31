@@ -9,7 +9,7 @@ use crate::{
 };
 use evidence::directory::{MAX_SNAPSHOT, Snapshot};
 use linux::{
-    clock, files, ipc,
+    clock, control, files, ipc,
     writer::{Outcome, Publish, Readback, Request},
 };
 use policy::timing::{Clock, Profile};
@@ -64,6 +64,7 @@ fn listener<T: DeserializeOwned + Send + 'static, R: Serialize + Send + Sync + '
 struct Owner {
     mode: Mode,
     owner_revision: String,
+    armed: Option<control::Arm>,
     profile: Profile,
     writer: Option<u32>,
     engine: Engine,
@@ -72,6 +73,17 @@ struct Owner {
 
 impl Owner {
     fn now(&mut self) -> Result<Clock> {
+        if self.mode == Mode::Enforce {
+            let current = control::require_arm(&self.owner_revision);
+            if self.armed.as_ref() != current.as_ref().ok() {
+                self.engine.invalidate_clock(clock::sample());
+                self.health.changed();
+                self.health.inspected = None;
+                self.health.inspected_ms = None;
+                self.armed = current.as_ref().ok().cloned();
+            }
+            current?;
+        }
         match clock::trusted(self.profile) {
             Ok(now) => {
                 self.engine.observe_clock(now)?;
@@ -120,8 +132,9 @@ impl Owner {
         let mut limited = false;
         let mut verified = None;
         if self.mode == Mode::Enforce {
-            let anchor = self.engine.batch().ok_or(Failure::Mismatch)?.anchor;
-            let request = Publish::new(&self.owner_revision, anchor, &plan)?;
+            let batch = self.engine.batch().ok_or(Failure::Mismatch)?;
+            let anchor = batch.anchor;
+            let request = Publish::new(&self.owner_revision, batch, &plan)?;
             let now = self.now()?;
             self.engine.check(&plan, now)?;
             self.health.submitted = Some(revision);
@@ -142,12 +155,12 @@ impl Owner {
             self.health.inspected_ms = Some(response.inspected_ms);
         }
         let now = self.now()?;
-        let different = self.engine.current().len() != plan.desired.len()
+        let different = self.engine.current().len() != plan.surviving().count()
             || self
                 .engine
                 .current()
                 .iter()
-                .zip(&plan.desired)
+                .zip(plan.surviving())
                 .any(|(a, b)| {
                     a.provenance != b.provenance
                         || a.device != b.device
@@ -220,8 +233,8 @@ impl Owner {
                     .and_then(|now| self.engine.collect(*batch, now).map_err(Into::into))
                 {
                     Ok(()) => {
-                        // While waiting for the first directory read there is
-                        // no cursor acknowledgement until persistence succeeds.
+                        // collect has committed the cursor even when we are
+                        // still waiting for the first directory snapshot.
                         match self.refresh().await {
                             Ok(()) => ack.accepted = true,
                             Err(error) => {
@@ -291,6 +304,11 @@ pub(crate) async fn serve() -> Result<()> {
     let mut owner = Owner {
         mode,
         profile,
+        armed: if mode == Mode::Enforce {
+            control::require_arm(&owner_revision).ok()
+        } else {
+            None
+        },
         owner_revision,
         writer,
         engine,

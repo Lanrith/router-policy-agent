@@ -1,13 +1,13 @@
 //! Replay the local admission and accounting stream. Only Journal authenticates
 //! provenance in service operation. Replay itself has no I/O or ambient clock.
 mod journal;
-pub use journal::{Authority, Journal, JournalError};
+pub use journal::{Authority, Journal, JournalError, Position};
 
 use crate::{Mac, digest, identifier};
 use policy::timing::{Clock, Observation, accounting_time};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::IpAddr,
 };
 
@@ -204,7 +204,7 @@ pub struct Replay {
     allowed: BTreeSet<String>,
     restart_ms: u64,
     checkpoint: Checkpoint,
-    seen: Vec<String>,
+    seen: VecDeque<String>,
     epochs: BTreeMap<String, u64>,
     down: BTreeSet<String>,
     admissions: BTreeMap<String, Decision>,
@@ -233,7 +233,7 @@ impl Replay {
             allowed,
             restart_ms,
             checkpoint,
-            seen: Vec::new(),
+            seen: VecDeque::new(),
             epochs: BTreeMap::new(),
             down: BTreeSet::new(),
             admissions: BTreeMap::new(),
@@ -286,7 +286,13 @@ impl Replay {
         let bytes = serde_json::to_vec(frame).map_err(|_| Error::Malformed)?;
         let hash = digest(&bytes);
         if frame.cursor <= self.checkpoint.cursor {
-            return if self.seen.get((frame.cursor - 1) as usize) == Some(&hash) {
+            let distance = self.checkpoint.cursor - frame.cursor;
+            let old = self
+                .seen
+                .len()
+                .checked_sub(distance as usize + 1)
+                .and_then(|i| self.seen.get(i));
+            return if old == Some(&hash) {
                 Ok(Outcome::Duplicate)
             } else {
                 Err(Error::Conflict)
@@ -295,7 +301,7 @@ impl Replay {
         if frame.cursor != self.checkpoint.cursor + 1 {
             return Err(Error::Gap);
         }
-        if self.seen.len() >= MAX_EVENTS {
+        if self.checkpoint.retired.len() >= MAX_EVENTS {
             return Err(Error::Capacity);
         }
         let nas = &frame.nas_id;
@@ -342,7 +348,10 @@ impl Replay {
             self.uncorrelated_count += 1;
         }
         self.checkpoint.chain = digest(format!("{}{hash}", self.checkpoint.chain).as_bytes());
-        self.seen.push(hash);
+        if self.seen.len() == MAX_EVENTS {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(hash);
         self.checkpoint.cursor = frame.cursor;
         Ok(outcome)
     }

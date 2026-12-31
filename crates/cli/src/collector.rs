@@ -1,9 +1,10 @@
-use crate::{
-    COLLECTOR, Failure, HISTORY, MAX_BATCH, RECONCILER, Result, event, identity, read, service,
-};
+use crate::{COLLECTOR, Failure, HISTORY, MAX_BATCH, RECONCILER, Result, event, identity, service};
 use clap::{Parser, Subcommand};
 use evidence::{
-    binding::{self, Facts},
+    binding::{
+        self, Facts,
+        sample::{Episodes, Sample},
+    },
     radius::{Checkpoint, Journal, JournalError},
 };
 use linux::{clock, files, ipc};
@@ -67,14 +68,30 @@ async fn notify(server: u32, message: Update, budget: Duration) -> Result<Ack> {
     Ok(ack)
 }
 
-fn evidence(site: &Installation, profile: Profile, journal: &mut Journal) -> Result<Collection> {
+fn evidence(
+    site: &Installation,
+    profile: Profile,
+    journal: &mut Journal,
+    episodes: &mut Episodes,
+) -> Result<Collection> {
     // A pending Stop or loss of ownership immediately after this anchor
     // cannot be masked by a late reply or a delayed publication.
-    let anchor = clock::trusted(profile)?;
-    let facts: Facts = read(Path::new(FACTS), MAX_BATCH, Some(0), true)?;
+    let mut anchor = clock::trusted(profile)?;
+    let raw = files::read(Path::new(FACTS), MAX_BATCH, Some(0), true)?;
+    let value = policy::strict::object(&raw, MAX_BATCH)?;
     let replay = journal.poll(Path::new(JOURNAL), clock::trusted(profile)?)?;
     let now = clock::trusted(profile)?;
-    let verified = binding::verify(&site.topology.index()?, &facts, replay, now, profile)?;
+    let topology = site.topology.index()?;
+    let facts: Facts = if value["schema"] == 2 {
+        let sample: Sample = serde_json::from_value(value).map_err(|_| Failure::Mismatch)?;
+        if sample.before.sampled.boot_ms < anchor.boot_ms {
+            anchor = sample.before.sampled;
+        }
+        episodes.correlate(&topology, sample, replay, now, profile)?
+    } else {
+        serde_json::from_value(value).map_err(|_| Failure::Mismatch)?
+    };
+    let verified = binding::verify(&topology, &facts, replay, now, profile)?;
     let mut issues = verified
         .issues
         .into_iter()
@@ -108,11 +125,17 @@ async fn follow(
     let restart = clock::trusted(profile)?;
     let ack = notify(server, Update::Resume {}, interval * 2).await?;
     let mut journal = Journal::open(Path::new(JOURNAL), restart.utc_ms, ack.checkpoint)?;
+    let mut episodes = Episodes::default();
+    let mut sent = None;
     loop {
         let start = Instant::now();
-        match evidence(site, profile, &mut journal) {
+        match evidence(site, profile, &mut journal, &mut episodes) {
             Ok(batch) => {
-                notify(server, Update::Evidence(Box::new(batch)), interval * 2).await?;
+                let stamp = (batch.anchor.boot_ms, batch.checkpoint.cursor);
+                if sent != Some(stamp) {
+                    notify(server, Update::Evidence(Box::new(batch)), interval * 2).await?;
+                    sent = Some(stamp);
+                }
             }
             Err(Failure::Journal(JournalError::Busy)) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;

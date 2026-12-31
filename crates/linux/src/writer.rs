@@ -33,6 +33,7 @@ pub struct Publish {
     pub owner_revision: String,
     pub revision: Revision,
     pub anchor: Clock,
+    pub position: evidence::radius::Position,
     pub grants: Vec<Grant>,
 }
 
@@ -165,15 +166,19 @@ impl Grant {
 }
 
 impl Publish {
-    pub fn new(owner_revision: &str, anchor: Clock, plan: &Proposal) -> Result<Self, Error> {
+    pub fn new(
+        owner_revision: &str,
+        batch: &reconcile::engine::Collection,
+        plan: &Proposal,
+    ) -> Result<Self, Error> {
         Ok(Self {
             schema: 1,
             owner_revision: owner_revision.into(),
             revision: plan.revision,
-            anchor,
+            anchor: batch.anchor,
+            position: (&batch.checkpoint).into(),
             grants: plan
-                .desired
-                .iter()
+                .surviving()
                 .map(Grant::from_contribution)
                 .collect::<Result<_, _>>()?,
         })
@@ -187,6 +192,7 @@ impl Publish {
     ) -> Result<(), Error> {
         let rev = self.revision;
         if self.schema != 1
+            || !evidence::identifier(&self.position.epoch)
             || self.owner_revision != site.owner_revision
             || rev.topology_generation != site.topology.generation
         {

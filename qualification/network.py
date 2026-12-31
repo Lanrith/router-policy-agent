@@ -39,7 +39,9 @@ def ip(*args):
 
 def endpoint(index, version):
     return (
-        ["192.0.2.2", "198.51.100.2"] if version == 4 else ["fd00:1::2", "fd00:2::2"]
+        ["192.0.2.2", "198.51.100.2", "10.20.30.2"]
+        if version == 4
+        else ["fd00:1::2", "fd00:2::2", "fd00:3::2"]
     )[index]
 
 
@@ -81,8 +83,8 @@ class Peer:
                 "dev",
                 dev,
             )
-            for port in (9000, 9001, 9002, 9003, 9004, 9010, 9011):
-                tcp = port >= 9010
+            for port in (443, 444, 9000, 9001, 9002, 9003, 9004, 9010, 9011):
+                tcp = port in (443, 444, 9010, 9011)
                 sock = socket.socket(
                     family(version), socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
                 )
@@ -124,7 +126,7 @@ class Peer:
         remote = target or endpoint(1 - self.index, version)
         with selectors.DefaultSelector() as watches:
             for which in [9001, port]:
-                tcp = which >= 9010
+                tcp = which in (443, 444, 8443, 8444, 8445, 9010, 9011)
                 local = 0 if which == 9001 else source
                 key = version, which, local, remote
                 if key not in self.clients:
@@ -177,7 +179,17 @@ class Peer:
         elif name == "ping":
             result = (
                 subprocess.run(
-                    ["ping", "-" + str(args[0]), "-c", "1", "-W", "1", args[1]],
+                    [
+                        "ping",
+                        "-" + str(args[0]),
+                        "-c",
+                        "1",
+                        "-W",
+                        "1",
+                        *(["-e", str(args[2])] if len(args) > 2 else []),
+                        args[1],
+                    ],
+                    check=False,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 ).returncode
@@ -204,16 +216,30 @@ def ask(peer, *args):
     return json.loads(line)
 
 
-def probe(peers, origin, version, port, expected, timeout=0.18, source=0, target=None):
+def probe(
+    peers,
+    origin,
+    version,
+    port,
+    expected,
+    timeout=0.18,
+    source=0,
+    target=None,
+    *,
+    destination=None,
+    delivered_port=None,
+):
     token, replies = ask(peers[origin], "probe", version, port, timeout, source, target)
-    delivered = ask(peers[1 - origin], "delivery", token)
+    destination = 1 - origin if destination is None else destination
+    received_port = delivered_port or port
+    delivered = ask(peers[destination], "delivery", token)
     for direction, ports in [("request", delivered), ("reply", replies)]:
         require(
             9001 in ports,
             ("simultaneous static control failed", direction, version, port),
         )
         require(
-            (port in ports) == expected,
+            ((received_port if direction == "request" else port) in ports) == expected,
             ("packet mismatch", origin, version, port, expected, direction, ports),
         )
     print(
@@ -223,7 +249,9 @@ def probe(peers, origin, version, port, expected, timeout=0.18, source=0, target
                 "family": version,
                 "port": port,
                 "expected": expected,
-                "delivered": port in delivered,
+                "service": received_port,
+                "destination": destination,
+                "delivered": received_port in delivered,
                 "replied": port in replies,
                 "control": True,
             }
@@ -233,17 +261,16 @@ def probe(peers, origin, version, port, expected, timeout=0.18, source=0, target
 
 
 @contextmanager
-def topology():
+def topology(count=2):
     isolated()
     peers = []
     try:
-        for index in range(2):
+        for index in range(count):
             peer = subprocess.Popen(
                 [sys.executable, __file__, str(index)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 text=True,
-                preexec_fn=lambda: os.unshare(os.CLONE_NEWNET),
             )
             peers.append(peer)
             require(
@@ -304,4 +331,5 @@ def topology():
 
 
 if __name__ == "__main__":
+    os.unshare(os.CLONE_NEWNET)
     Peer(int(sys.argv[1])).serve()

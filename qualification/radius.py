@@ -37,6 +37,9 @@ def prepare():
     log.mkdir(parents=True, exist_ok=True)
     for directory in [log, Path("/run/freeradius")]:
         shutil.chown(directory, "freerad", "freerad")
+    if "lanrith-records:" not in Path("/etc/group").read_text():
+        with Path("/etc/group").open("a") as groups:
+            groups.write("lanrith-records:x:748:\n")
     if "lanrith-evidence" not in Path("/etc/group").read_text():
         with Path("/etc/group").open("a") as groups:
             groups.write("lanrith-evidence:x:747:freerad\n")

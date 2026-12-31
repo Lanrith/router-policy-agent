@@ -20,6 +20,10 @@ use std::{
     net::IpAddr,
 };
 
+mod translation;
+use translation::Relay;
+pub use translation::{Mapping, Translation};
+
 const MAX_CELLS: usize = 16_384;
 const MAX_WORK: usize = 4_194_304;
 pub const DYNAMIC: u32 = 0xa0000000;
@@ -57,6 +61,8 @@ pub struct Routes {
     pub sampled: Clock,
     pub interfaces: BTreeMap<String, Link>,
     pub routes: Vec<Route>,
+    #[serde(default)]
+    pub mappings: Vec<Mapping>,
     pub wan_online: bool,
     pub unsupported_paths: usize,
 }
@@ -86,6 +92,7 @@ impl Routes {
                 return Err(Error::Contract);
             }
         }
+        translation::validate(self, &seen)?;
         let mut ranges = BTreeMap::new();
         for route in &self.routes {
             let link = self
@@ -193,6 +200,7 @@ fn number(address: IpAddr) -> u128 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct Path {
     family: Family,
+    relay: Option<Relay>,
     ingress: u32,
     egress: u32,
 }
@@ -298,10 +306,10 @@ struct Cell {
 }
 
 impl Cell {
-    fn emit(&self, path: Path, out: &mut Manifest) -> Result<()> {
+    fn leg(&self, path: Path, region: Region, out: &mut Manifest) -> Result<()> {
         let until = self.basis.until()?;
-        let lo = self.region.key(path, false);
-        let hi = self.region.key(path, true);
+        let lo = region.key(path, false);
+        let hi = region.key(path, true);
         let checked = |key: &[u8]| [&self.flow.to_be_bytes()[..], key].concat();
         out.push(
             Role::Check(path.family),
@@ -321,13 +329,28 @@ impl Cell {
                 until,
             },
         )?;
+        Ok(())
+    }
+
+    fn emit(&self, path: Path, out: &mut Manifest) -> Result<()> {
+        let until = self.basis.until()?;
+        if let Some(relay) = path.relay {
+            relay.emit(self, path, out)?;
+        } else {
+            self.leg(path, self.region, out)?;
+        }
         out.push(
             Role::Live,
             Element::plain(self.delivery.to_ne_bytes().to_vec(), until),
         )?;
         for (index, basis) in [path.ingress, path.egress].into_iter().zip(&self.basis.0) {
             if let Some(identity) = basis {
-                identity.emit(out, path.family, index, self.delivery)?
+                let family = if identity.address.is_ipv4() {
+                    Family::V4
+                } else {
+                    Family::V6
+                };
+                identity.emit(out, family, index, self.delivery)?
             }
         }
         Ok(())
@@ -494,9 +517,45 @@ fn icmp(protocol: u128, types: &BTreeSet<u8>) -> Vec<(Span, Span)> {
 #[derive(Debug, Default)]
 pub struct Plane {
     generation: u64,
+    paths: BTreeMap<(u32, Family), PathProof>,
+    mappings: Vec<Mapping>,
     cells: BTreeMap<Path, Vec<Cell>>,
     pub unsupported: usize,
     pub(super) continuity: Option<u64>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct PathProof {
+    name: String,
+    incarnation: u64,
+    networks: Vec<(IpNet, Class)>,
+}
+
+fn proofs(routes: &Routes) -> Result<BTreeMap<(u32, Family), PathProof>> {
+    let mut proofs = BTreeMap::new();
+    for route in &routes.routes {
+        let link = routes
+            .interfaces
+            .get(&route.interface)
+            .ok_or(Error::Contract)?;
+        let family = if route.prefix.addr().is_ipv4() {
+            Family::V4
+        } else {
+            Family::V6
+        };
+        let proof = proofs
+            .entry((link.index, family))
+            .or_insert_with(|| PathProof {
+                name: route.interface.clone(),
+                incarnation: link.incarnation,
+                networks: Vec::new(),
+            });
+        proof.networks.push((route.prefix, route.class.clone()));
+    }
+    for proof in proofs.values_mut() {
+        proof.networks.sort_by_key(|(prefix, _)| *prefix);
+    }
+    Ok(proofs)
 }
 
 impl Plane {
@@ -507,9 +566,23 @@ impl Plane {
         previous: Option<&Self>,
         mut issue: impl FnMut() -> Result<u32>,
     ) -> Result<Self> {
-        let old = previous.filter(|prev| prev.generation == routes.generation);
+        let paths = proofs(routes)?;
+        // Route generations fence all submissions. At reconciliation an
+        // unchanged pair of links can keep its established exchanges when
+        // an unrelated route goes offline. The relay identity is in Path.
+        let old = previous.filter(|prev| {
+            prev.generation == routes.generation
+                || prev.paths != paths
+                || prev.mappings != routes.mappings
+        });
+        let stable = paths
+            .iter()
+            .filter_map(|(id, proof)| (old?.paths.get(id) == Some(proof)).then_some(*id))
+            .collect::<BTreeSet<_>>();
         let mut result = Self {
             generation: routes.generation,
+            paths,
+            mappings: routes.mappings.clone(),
             unsupported: routes.unsupported_paths,
             ..Self::default()
         };
@@ -565,6 +638,7 @@ impl Plane {
                     (index, device_index, peer, device)
                 };
                 let path = Path {
+                    relay: None,
                     family,
                     ingress,
                     egress,
@@ -580,6 +654,15 @@ impl Plane {
                         .push((Region([src, dst, *protocol, *port]), basis.clone()));
                 }
             }
+            translation::project(
+                routes,
+                &mut grouped,
+                grant,
+                &basis,
+                device_index,
+                &mut work,
+                &mut count,
+            )?;
             if initial == count {
                 result.unsupported += 1
             }
@@ -590,7 +673,11 @@ impl Plane {
                 .iter()
                 .map(|(r, b)| (*r, Input::Current(b)))
                 .collect();
-            if let Some(cells) = old.and_then(|old| old.cells.get(&path)) {
+            let remote = path.relay.map_or(path.family, |relay| relay.families().1);
+            if stable.contains(&(path.ingress, path.family))
+                && stable.contains(&(path.egress, remote))
+                && let Some(cells) = old.and_then(|old| old.cells.get(&path))
+            {
                 items.extend(cells.iter().map(|c| (c.region, Input::Previous(c))));
             }
             let mut partition = Partition {

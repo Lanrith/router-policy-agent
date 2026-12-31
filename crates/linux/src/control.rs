@@ -11,9 +11,9 @@ use std::{
     path::Path,
 };
 
-pub const CONTROL: &str = "/var/lib/lanrith/policy-v3";
-pub const WRITER: &str = "/var/lib/lanrith/policy-v3/writer";
-pub const HISTORY: &str = "/var/lib/lanrith/policy-v3/history";
+pub const CONTROL: &str = "/var/lib/router-policy-v3";
+pub const WRITER: &str = "/var/lib/router-policy-v3/writer";
+pub const HISTORY: &str = "/var/lib/router-policy-v3/history";
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -50,6 +50,7 @@ fn write(dir: &File, name: &str, body: &[u8], permissions: u32) -> Result<()> {
         )
         .map_err(|_| Error::Authority)?,
     );
+    rustix::fs::fchmod(&file, Mode::from_raw_mode(permissions)).map_err(|_| Error::Authority)?;
     file.write_all(body)
         .and_then(|()| file.sync_all())
         .map_err(|_| Error::Authority)

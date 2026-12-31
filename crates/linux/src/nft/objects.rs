@@ -63,19 +63,24 @@ impl Family {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Role {
     Gate(Table),
+    Window(Table),
     Revision,
     Start(Family),
     Check(Family),
     Target(Family),
     Source(Family),
+    Relay,
     Delivery(Family),
     Live,
 }
 
-pub const ROLES: [Role; 14] = [
+pub const ROLES: [Role; 17] = [
     Role::Gate(Table::Inet),
     Role::Gate(Table::Egress),
+    Role::Window(Table::Inet),
+    Role::Window(Table::Egress),
     Role::Revision,
+    Role::Relay,
     Role::Start(Family::V4),
     Role::Start(Family::V6),
     Role::Check(Family::V4),
@@ -92,15 +97,16 @@ pub const ROLES: [Role; 14] = [
 impl Role {
     pub fn table(self) -> Table {
         match self {
-            Self::Gate(t) => t,
+            Self::Gate(t) | Self::Window(t) => t,
             Self::Delivery(_) | Self::Live => Table::Egress,
             _ => Table::Inet,
         }
     }
     pub fn key_len(self) -> usize {
         match self {
-            Self::Gate(_) | Self::Live => 4,
+            Self::Gate(_) | Self::Window(_) | Self::Live => 4,
             Self::Revision => 24,
+            Self::Relay => 8,
             Self::Start(f) => 16 + 2 * f.size(),
             Self::Check(f) => 20 + 2 * f.size(),
             Self::Source(f) | Self::Delivery(f) => 16 + f.size(),
@@ -109,14 +115,16 @@ impl Role {
     }
     pub fn capacity(self) -> usize {
         match self {
-            Self::Gate(_) | Self::Revision => 1,
+            Self::Gate(_) | Self::Window(_) | Self::Revision => 1,
             _ => 16384,
         }
     }
     pub fn name(self, bank: Bank) -> String {
         let name = match self {
             Self::Gate(_) => "gate".into(),
+            Self::Window(_) => "window".into(),
             Self::Revision => "version".into(),
+            Self::Relay => "relay".into(),
             Self::Live => "live".into(),
             Self::Start(f) => format!("start{}", f.digit()),
             Self::Check(f) => format!("check{}", f.digit()),
@@ -294,7 +302,7 @@ impl Manifest {
     }
     pub fn verify(&self, bank: Bank, margin: u64) -> Result<()> {
         for role in ROLES {
-            if matches!(role, Role::Gate(_) | Role::Revision) {
+            if matches!(role, Role::Gate(_) | Role::Window(_) | Role::Revision) {
                 continue;
             }
             let start = clock::boot_ms();

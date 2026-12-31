@@ -41,6 +41,7 @@ pub(crate) fn contract(site: &Installation) -> Result<Seal> {
 }
 
 struct Proof {
+    started: Clock,
     arm: Arm,
     revision: String,
     profile: Profile,
@@ -48,6 +49,9 @@ struct Proof {
 
 impl Proof {
     fn check(&self, request: &Publish, routes: &Routes) -> std::result::Result<Clock, Error> {
+        if request.anchor.boot_ms < self.started.boot_ms {
+            return Err(Error::Generation);
+        }
         if control::require_arm(&self.revision)? != self.arm {
             return Err(Error::Disabled);
         }
@@ -56,12 +60,25 @@ impl Proof {
         if current.generation != routes.generation
             || current.interfaces != routes.interfaces
             || current.routes != routes.routes
+            || current.mappings != routes.mappings
             || current.wan_online != routes.wan_online
             || current.topology_generation != request.revision.topology_generation
         {
             return Err(Error::Generation);
         }
-        for (name, link) in &current.interfaces {
+        let physical = current
+            .interfaces
+            .iter()
+            .map(|(name, link)| (name, link.index));
+        let tunnels = current
+            .mappings
+            .iter()
+            .map(|mapping| (&mapping.interface, mapping.index));
+        let mut checked = std::collections::BTreeSet::new();
+        for (name, index) in physical.chain(tunnels) {
+            if !checked.insert((name, index)) {
+                continue;
+            }
             if name.is_empty()
                 || !name
                     .bytes()
@@ -73,10 +90,14 @@ impl Proof {
             }
             let value = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
                 .map_err(|_| Error::Contract)?;
-            if value.trim().parse::<u32>() != Ok(link.index) {
+            if value.trim().parse::<u32>() != Ok(index) {
                 return Err(Error::Contract);
             }
         }
+        request
+            .position
+            .verify(Path::new("/run/lanrith-radius"))
+            .map_err(|_| Error::Generation)?;
         clock::trusted(self.profile).map_err(|_| Error::Clock)
     }
 }
@@ -114,6 +135,7 @@ async fn serve() -> Result<()> {
     let mut serial = Serial::resume(Path::new(control::WRITER))?;
     let seal = contract(&site)?;
     let proof = Proof {
+        started: clock::sample(),
         arm: control::require_arm(&site.owner_revision)?,
         revision: site.owner_revision.clone(),
         profile,
@@ -142,6 +164,9 @@ async fn serve() -> Result<()> {
             Err(error) => {
                 if !inspect {
                     let _ = backend.clear();
+                }
+                if matches!(error, Failure::Writer(Error::Disabled)) {
+                    return Err(error);
                 }
                 failures = failures.saturating_add(1);
                 if failures.is_power_of_two() {

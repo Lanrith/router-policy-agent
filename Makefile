@@ -2,7 +2,7 @@ CARGO ?= cargo
 LANRITH ?= ../lanrith-rust
 VERSION ?= $(shell cat VERSION)
 WORK ?= target/qualification
-SUITES ?= kernel service radius translation
+SUITES ?= owner kernel service radius translation tunnel faults
 RPA_CASES ?= 65536
 
 .PHONY: build fmt check test lint security fuzz kernel integration fixtures vm package help

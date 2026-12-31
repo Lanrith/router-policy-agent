@@ -373,3 +373,155 @@ fn t12_ignored_vlan_never_imposes_placement_and_sent_vlan_always_does() {
         .unwrap();
     assert!(verified(&facts(&topology()), &stream).bindings.is_empty());
 }
+
+fn live(time: u64) -> sample::Sample {
+    let links = sample::Links {
+        sampled: now(time),
+        verified: BTreeSet::from(["devices".into()]),
+        assignments: vec![],
+    };
+    let mut addresses = Vec::new();
+    for (address, kind) in [
+        ("10.20.0.2", ProofKind::Dhcp),
+        ("fd20::a", ProofKind::AuthenticatedIpv6),
+        ("fd20::e", ProofKind::AuthenticatedIpv6),
+    ] {
+        addresses.push(sample::Address {
+            network: "devices".into(),
+            address: address.parse().unwrap(),
+            mac: MAC.parse().unwrap(),
+            kind,
+            observed: Observation {
+                observed_ms: 101_000,
+                valid_until_ms: Some(132_000),
+            },
+            state: State::Current,
+            generation: 1,
+        });
+    }
+    sample::Sample {
+        schema: 2,
+        topology_generation: 4,
+        before: links.clone(),
+        after: links,
+        addresses,
+    }
+}
+
+#[test]
+fn t04_live_exact_session_requires_attachment_when_accounting_omits_vlan() {
+    let site = topology();
+    let site = site.index().unwrap();
+    let profile = Timing::default().validate(60_000).unwrap();
+    let mut stream = replay(0);
+    admitted(&mut stream, 1, "a", 100);
+    let mut episodes = sample::Episodes::default();
+    let mut input = live(102);
+    let mut project = |item: sample::Sample| {
+        let facts = episodes
+            .correlate(&site, item, &stream, now(102), profile)
+            .unwrap();
+        verify(&site, &facts, &stream, now(102), profile)
+            .unwrap()
+            .bindings
+    };
+    assert!(project(input.clone()).is_empty());
+    let attestation = sample::Assignment {
+        nas_id: "west".into(),
+        admission_id: "a".into(),
+        session_id: "reused".into(),
+        attachment: "radio".into(),
+        network: "devices".into(),
+        mac: MAC.parse().unwrap(),
+        observed: Observation {
+            observed_ms: 101_000,
+            valid_until_ms: Some(130_000),
+        },
+    };
+    input.before.assignments.push(attestation.clone());
+    assert!(project(input.clone()).is_empty());
+    input.after.assignments.push(attestation.clone());
+    let records = project(input.clone());
+    assert_eq!(records.len(), 2);
+    assert!(
+        records
+            .iter()
+            .all(|b| b.endpoint.address.to_string() != "fd20::e")
+    );
+    input.after.assignments[0].session_id = "other".into();
+    assert!(project(input.clone()).is_empty());
+    input.after.assignments[0] = attestation.clone();
+    input.after.assignments.push(attestation);
+    assert!(project(input).is_empty());
+}
+
+#[test]
+fn t04_live_reassignment_aging_and_frozen_sampler() {
+    let site = topology();
+    let site = site.index().unwrap();
+    let profile = Timing::default().validate(60_000).unwrap();
+    let mut stream = replay(0);
+    stream
+        .apply(
+            &frame(1, 100, Event::Admission(login("a", Source::Upstream))),
+            now(100),
+        )
+        .unwrap();
+    let mut start = report("a", 100, 0);
+    start.vlan = Some(20);
+    stream
+        .apply(&frame(2, 100, Event::Start(start)), now(100))
+        .unwrap();
+    let mut episodes = sample::Episodes::default();
+    let mut project = |item: sample::Sample| {
+        let clock = item.after.sampled;
+        let facts = episodes
+            .correlate(&site, item, &stream, clock, profile)
+            .unwrap();
+        verify(&site, &facts, &stream, clock, profile)
+            .unwrap()
+            .bindings
+    };
+    let first = project(live(102));
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].generation, project(live(103))[0].generation);
+    let mut next = live(104);
+    let mut conflict = next.addresses[0].clone();
+    conflict.mac = "02:00:00:00:00:aa".parse().unwrap();
+    next.addresses.push(conflict);
+    let current = project(next);
+    assert_eq!(current.len(), 1);
+    assert!(current[0].endpoint.address.is_ipv6());
+    let reacquired = project(live(105));
+    assert_ne!(first[0].generation, reacquired[0].generation);
+    assert_eq!(first[1].generation, reacquired[1].generation);
+    let mut missing = live(106);
+    missing.after.verified.clear();
+    assert!(project(missing).is_empty());
+    assert_eq!(
+        episodes
+            .correlate(&site, live(108), &stream, now(110), profile)
+            .unwrap_err(),
+        Issue::Stale
+    );
+}
+
+#[test]
+fn t04_continuous_accounting_outlives_duplicate_window() {
+    let mut stream = replay(0);
+    let mut auth = login("long", Source::Upstream);
+    auth.session_limit_s = None;
+    stream
+        .apply(&frame(1, 10, Event::Admission(auth)), now(10))
+        .unwrap();
+    stream
+        .apply(&frame(2, 10, Event::Start(report("long", 10, 0))), now(10))
+        .unwrap();
+    for i in 1..=65_537 {
+        let at = 10 + 60 * i;
+        let update = frame(2 + i, at, Event::Interim(report("long", at, 60 * i)));
+        assert_eq!(stream.apply(&update, now(at)).unwrap(), Outcome::Observed);
+    }
+    assert_eq!(stream.checkpoint().unwrap().cursor, 65_539);
+    assert_eq!(stream.sessions().next().unwrap().duration_s, 65_537 * 60);
+}
