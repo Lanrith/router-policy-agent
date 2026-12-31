@@ -4,7 +4,9 @@
 use crate::{
     COLLECTOR, Failure, HELPER, HISTORY, MAX_BATCH, MAX_CONFIG, READER, RECONCILER, Result,
     collector::{Ack, Update},
-    event, service,
+    event,
+    reader::Progress,
+    service,
     status::{self, Health, Query},
 };
 use evidence::directory::{MAX_SNAPSHOT, Snapshot};
@@ -83,6 +85,7 @@ impl Owner {
                 self.health.changed();
                 self.health.inspected = None;
                 self.health.inspected_ms = None;
+                self.health.inspection = None;
                 self.armed = current.as_ref().ok().cloned();
             }
             current?;
@@ -121,12 +124,17 @@ impl Owner {
         if self.mode == Mode::Shadow {
             return Ok(());
         }
+        let start = Instant::now();
         self.health.inspected = None;
+        self.health.inspection = None;
+        self.health.inspected_ms = None;
         let result = self.submit(Request::Withdraw {}).await?;
         if result.outcome != Outcome::Empty || result.entries != 0 {
             return Err(Failure::Refused);
         }
         self.health.inspected_ms = Some(result.inspected_ms);
+        self.health.inspection = Some(result);
+        self.health.withdrawal_ms = Some(start.elapsed().as_millis() as u64);
         Ok(())
     }
 
@@ -158,6 +166,7 @@ impl Owner {
             verified = response.revision;
             self.health.inspected = verified;
             self.health.inspected_ms = Some(response.inspected_ms);
+            self.health.inspection = Some(response);
         }
         let now = self.now()?;
         let different = self.engine.current().len() != plan.surviving().count()
@@ -171,6 +180,10 @@ impl Owner {
                         || a.device != b.device
                         || a.deadline.utc_ms() != b.deadline.utc_ms()
                 });
+        let lost = self.engine.current().len() > plan.surviving().count();
+        if different {
+            self.health.invalidated(&self.engine, &plan, now.utc_ms);
+        }
         self.engine.finish(plan, now, verified)?;
         if different {
             self.health.changed()
@@ -190,6 +203,16 @@ impl Owner {
         } else {
             "verified"
         };
+        if lost {
+            self.health.last_invalidation = Some((
+                now.utc_ms,
+                match reason {
+                    "predicted" | "verified" => "contribution_removed",
+                    _ => reason,
+                }
+                .into(),
+            ));
+        }
         self.health.record(reason, false);
         Ok(())
     }
@@ -204,6 +227,11 @@ impl Owner {
         let reason = error.to_string();
         let wait = reason == "waiting";
         let first = self.health.reason != reason;
+        if self.engine.clear_predictions() || self.health.report.contributions > 0 {
+            self.health.changed();
+            self.health.report.contributions = 0;
+            self.health.last_invalidation = Some((clock::sample().utc_ms, reason.clone()));
+        }
         self.health.record(&reason, !wait);
         if first && !wait {
             event(&reason, self.health.failures)
@@ -231,13 +259,27 @@ impl Owner {
                     self.failed(Failure::Mismatch).await;
                 }
             }
-            Update::Evidence(batch) => {
+            Update::Evidence { batch, recent } => {
                 let started = Instant::now();
+                let same_origin = self
+                    .engine
+                    .history()
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.epoch == batch.checkpoint.epoch);
+                let valid = recent.valid(batch.checkpoint.cursor);
+                let anchor = batch.anchor;
                 match self
                     .now()
                     .and_then(|now| self.engine.collect(*batch, now).map_err(Into::into))
                 {
                     Ok(()) => {
+                        self.health.last_collection_ms = Some(anchor.utc_ms);
+                        if valid {
+                            self.health.recent(recent, same_origin);
+                        } else {
+                            self.health.recent(Default::default(), false);
+                        }
                         // collect has committed the cursor even when we are
                         // still waiting for the first directory snapshot.
                         match self.refresh().await {
@@ -261,11 +303,15 @@ impl Owner {
     }
 
     async fn handle_directory(&mut self, snapshot: Snapshot) -> ipc::Receipt {
+        let started = snapshot.started_ms();
         let result = self
             .now()
             .and_then(|now| self.engine.directory(snapshot, now).map_err(Into::into));
         match result {
             Ok(()) => {
+                self.health.directory_changed();
+                self.health.reader_failure = None;
+                self.health.last_directory_ms = Some(started);
                 if let Err(error) = self.refresh().await {
                     self.failed(error).await
                 }
@@ -319,7 +365,19 @@ pub(crate) async fn serve() -> Result<()> {
         engine,
         health: Health::default(),
     };
+    owner.health.timing = profile.timing();
+    owner
+        .health
+        .owner_revision
+        .clone_from(&owner.owner_revision);
     owner.health.record("initializing", false);
+    let mut reader_progress = listener::<Progress, ipc::Receipt>(
+        ipc::READER_PROGRESS,
+        files::account(READER)?,
+        1024,
+        1024,
+        100,
+    )?;
     let mut directory = listener::<Snapshot, ipc::Receipt>(
         ipc::DIRECTORY,
         files::account(READER)?,
@@ -363,6 +421,18 @@ pub(crate) async fn serve() -> Result<()> {
                     Err(error)=>owner.failed(error).await,
                     _=>{}
                 }
+            }
+            progress=reader_progress.recv()=>{
+                let (report,reply)=progress.ok_or(Failure::Request)?;
+                let now=clock::sample();
+                let accepted=report.attempt_ms<=now.utc_ms && report.consecutive>0
+                    && report.retry_boot_ms<=now.boot_ms.saturating_add(profile.timing().directory_ms)
+                    && owner.health.last_directory_ms.is_none_or(|ms|report.attempt_ms>=ms);
+                if accepted {
+                    owner.health.reader_failure=Some(report);
+                    owner.health.record("reader_failure",true);
+                }
+                let _=reply.send(ipc::Receipt{accepted,sequence:0});
             }
             query=queries.recv()=>{
                 let (query,reply)=query.ok_or(Failure::Request)?;

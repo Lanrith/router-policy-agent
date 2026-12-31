@@ -10,7 +10,8 @@ pub const MAX_DEVICES: usize = 4096;
 pub const MAX_GROUPS: usize = 8192;
 pub const MAX_SNAPSHOT: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
 pub enum Error {
     #[error("directory_schema")]
     Schema,

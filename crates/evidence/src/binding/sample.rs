@@ -189,11 +189,13 @@ impl Episodes {
             ownership: Vec::new(),
         };
         let mut sessions = BTreeMap::new();
-        for session in replay.sessions() {
+        for session in replay.observed_sessions() {
             if let (Some(a), Some(b)) = (before.proof(site, session), after.proof(site, session))
                 && a.link == b.link
             {
-                sessions.insert((session.admission.mac, a.link.network.clone()), session);
+                if session.admission.source == Some(crate::radius::Source::Upstream) {
+                    sessions.insert((session.admission.mac, a.link.network.clone()), session);
+                }
                 facts.before.push(a);
                 facts.after.push(b);
             }

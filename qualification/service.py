@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import pwd
+import socket
 import sys
+import struct
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,17 +36,18 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def directory(enabled=True):
+def directory(enabled=True, count=1):
     records = {
         "devices": [dict(id="device-1", key=mac(0), mac=mac(0), active=True)],
         "groups": [
             dict(
-                id="group-1",
+                id=f"group-{index:03}",
                 members=["device-1"],
                 document={
                     "policy": encode({"schema_version": 3, "rules": [RULE]}).decode()
                 },
             )
+            for index in range(1, count + 1)
         ]
         if enabled
         else [],
@@ -196,11 +199,24 @@ def pending(mode):
 
 def check_status():
     health_json = run(k.PREFIX + "status", "health")
-    for marker in [ID, SESSION, mac(0), endpoint(0, 4), "group-1", "device-1"]:
+    for marker in [ID, SESSION, mac(0), endpoint(0, 4), "group-001", "device-1"]:
         require(marker not in health_json, "private health field")
     report = json.loads(run(k.PREFIX + "status", "grants"))
     require(
         len(report["entries"]) == 2 and ID not in json.dumps(report), "detailed view"
+    )
+    joins = run(k.PREFIX + "status", "admissions")
+    require(ID not in joins and SESSION not in joins, "admission correlation secret")
+    admission = json.loads(joins)["entries"][0]
+    require(
+        admission["eligible"]
+        and admission["verified_network"] == "lan0"
+        and admission["contributors"] == 2,
+        ("eligibility", admission),
+    )
+    require(
+        all(entry["observed_match"] == "unknown" for entry in report["entries"]),
+        "imagined packet match",
     )
     try:
         k.request(STATUS, {"query": "grants"}, k.USERS["reader"])
@@ -208,6 +224,97 @@ def check_status():
         pass
     else:
         raise AssertionError("unauthorized reader viewed details")
+
+
+def comparison():
+    flow = dict(
+        source=k.grant()["endpoint"],
+        destination=k.grant(index=1)["endpoint"],
+        transport={"udp": {"source": 34422, "destination": 9000}},
+    )
+    cases = [
+        dict(
+            name=label,
+            flow=flow,
+            previously_allowed=label == "allow",
+            independent=[label],
+            path_verified=True,
+            translations=[],
+        )
+        for label in ["unmatched", "allow", "deny"]
+    ]
+    document = dict(schema=1, owner_revision=k.OWNER, cases=cases)
+    path = Path("/run/compare.json")
+    k.save(path, document)
+    diff = json.loads(run(k.PREFIX + "status", "compare", str(path)))
+    first, overlap, veto = diff["entries"]
+    require(
+        first["newly_reachable"] and first["basis"] == "dynamic", ("predicted", diff)
+    )
+    require(
+        overlap["static_overlap"]
+        and veto["blocked_subset"]
+        and not veto["predicted_allowed"],
+        "independent policy",
+    )
+    k.save(path, cases[0])
+    explanation = json.loads(run(k.PREFIX + "status", "explain", str(path)))
+    require(
+        explanation["matching_contributions"][0]["group"] == "group-001"
+        and explanation["packet_observation"] == "unknown",
+        "explanation",
+    )
+    document["owner_revision"] = "d" * 64
+    bad = k.request(STATUS, dict(query="compare", input=document), 0)
+    require(bad.get("restart") and bad.get("error") == "owner_revision", "owner pin")
+    return diff["entries"]
+
+
+def pages_and_outage():
+    directory(count=21)
+    wait_for(lambda h: h["report"]["contributions"] == 42)
+    first = k.request(STATUS, {"query": "grants"}, 0)
+    require(first["truncated"] and len(first["entries"]) == 32, "diagnostic page bound")
+    request = {"query": "grants", "cursor": first["next"]}
+    last = k.request(STATUS, request, 0)
+    require(not last["truncated"] and len(last["entries"]) == 10, "end of page")
+    response = k.request(
+        "/run/router-policy-reconcile/reader-progress.sock",
+        dict(
+            reason={"directory": "tls"},
+            consecutive=1,
+            attempt_ms=k.now()["utc_ms"],
+            retry_boot_ms=k.now()["boot_ms"] + 1000,
+        ),
+        k.USERS["reader"],
+    )
+    require(response["accepted"], "reader notification")
+    status = health()
+    require(
+        status["state"] == "degraded"
+        and status["retry_ms"] <= 1000
+        and status["report"]["contributions"] == 42,
+        "provider failure was hidden",
+    )
+    directory()
+    wait_for(lambda h: h["report"]["contributions"] == 2 and "reader_failure" not in h)
+    require(k.request(STATUS, request, 0).get("restart"), "stale cursor")
+    for invalid in [{"query": "health", "withdraw": True}, {"query": "withdraw"}]:
+        try:
+            k.request(STATUS, invalid, 0)
+        except (OSError, AssertionError):
+            continue
+        raise AssertionError("accepted mutation on read-only socket")
+
+
+def blocked_consumer():
+    client = socket.socket(socket.AF_UNIX)
+    client.settimeout(1)
+    client.connect(STATUS)
+    # Hold the service open with an incomplete request. Its independent
+    # timeout must not prevent a withdrawal or touch any proof.
+    client.sendall(struct.pack("!4sI", b"LRP1", 100) + b"{")
+    return client
 
 
 def main():
@@ -240,6 +347,8 @@ def main():
                 "shadow submitted",
             )
             check_status()
+            expected = comparison()
+            pages_and_outage()
             probe(peers, 0, 4, 9000, False)
         require(history() == prior, "shadow changed durable state")
         print("T10 disabled and shadow isolation passed", flush=True)
@@ -262,6 +371,7 @@ def main():
             probe(peers, 0, 4, 9000, True)
             probe(peers, 0, 6, 9000, True)
             check_status()
+            require(comparison() == expected, "shadow/enforce disagreement")
             # Same binding and advanced session age may cross an existing
             # proposal without lending its newer timestamp to that proposal.
             proof = k.proposal(1, [])["position"]
@@ -311,6 +421,7 @@ def main():
                 )
             )
             probe(peers, 0, 4, 9000, True)
+            blocked = blocked_consumer()
             t0 = time.monotonic()
             emit("stop", dict(admission_id=ID, session_id=SESSION))
             require(
@@ -324,7 +435,15 @@ def main():
                 2,
             )
             elapsed = time.monotonic() - t0
+            blocked.close()
             require(elapsed < 2, ("stop propagation", elapsed))
+            row = k.request(STATUS, {"query": "admissions"}, 0)["entries"][0]
+            require(
+                not row["eligible"]
+                and row["reason"] == "retired"
+                and "last_invalidation" in row,
+                ("stop not attributed", row),
+            )
             probe(peers, 0, 4, 9000, False)
             require(history() != prior, "missing enforce checkpoint")
             require(

@@ -14,6 +14,7 @@ use tokio::{
 };
 
 pub const DIRECTORY: &str = "/run/router-policy-reconcile/directory.sock";
+pub const READER_PROGRESS: &str = "/run/router-policy-reconcile/reader-progress.sock";
 pub const COLLECTION: &str = "/run/router-policy-reconcile/collection.sock";
 pub const STATUS: &str = "/run/router-policy-reconcile/status.sock";
 pub const CONTINUITY: &str = "/run/router-policy-collector/continuity.sock";

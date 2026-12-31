@@ -608,3 +608,32 @@ fn t04_intervening_ipv6_loss_does_not_retire_ipv4_or_preserve_reacquired_flows()
     assert_eq!(current[&false], 101_000);
     assert_eq!(current[&true], 104_000);
 }
+
+#[test]
+fn t10_refused_admissions_are_visible_and_bounded_without_moving_authority() {
+    let mut stream = replay(0);
+    admitted(&mut stream, 1, "accepted", 100);
+    for cursor in 3..=263 {
+        let denied = Admission {
+            accepted: false,
+            source: None,
+            upstream: Upstream::Reject,
+            reject_action: RejectAction::Reject,
+            ..login(&format!("refusal-{cursor}"), Source::LocalDefault)
+        };
+        assert_eq!(
+            stream.apply(&frame(cursor, 101, Event::Admission(denied)), now(101)),
+            Ok(Outcome::Refused)
+        );
+    }
+    let checkpoint = stream.checkpoint().unwrap().clone();
+    let recent = stream.recent();
+    assert_eq!(recent.entries.len(), MAX_RECENT);
+    assert_eq!(recent.omitted, 6);
+    assert_eq!(recent.entries[0].number, 263);
+    assert!(recent.entries.iter().all(|e| !e.admission.accepted));
+    assert!(recent.valid(263));
+    assert!(!recent.valid(262));
+    assert_eq!(stream.checkpoint().unwrap(), &checkpoint);
+    assert_eq!(stream.sessions().count(), 1);
+}

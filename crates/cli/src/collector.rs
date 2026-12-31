@@ -7,7 +7,7 @@ use evidence::{
         self, Facts,
         sample::{Episodes, Sample},
     },
-    radius::{Checkpoint, Journal, JournalError, Position},
+    radius::{Checkpoint, Journal, JournalError, Position, Recent},
 };
 use linux::{clock, files, ipc};
 use policy::timing::Profile;
@@ -46,7 +46,10 @@ enum Command {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Update {
     Resume {},
-    Evidence(Box<Collection>),
+    Evidence {
+        batch: Box<Collection>,
+        recent: Recent,
+    },
     Unavailable {},
 }
 
@@ -79,7 +82,7 @@ fn evidence(
     profile: Profile,
     journal: &mut Journal,
     episodes: &mut Episodes,
-) -> Result<Collection> {
+) -> Result<(Collection, Recent)> {
     // A pending Stop or loss of ownership immediately after this anchor
     // cannot be masked by a late reply or a delayed publication.
     let mut anchor = clock::trusted(profile)?;
@@ -111,15 +114,18 @@ fn evidence(
             issues.insert(name.into(), count as usize);
         }
     }
-    Ok(Collection {
-        schema: 1,
-        topology_generation: facts.topology_generation,
-        facts_sequence: facts.sequence,
-        anchor,
-        checkpoint: journal.checkpoint()?.clone(),
-        bindings: verified.bindings,
-        issues,
-    })
+    Ok((
+        Collection {
+            schema: 1,
+            topology_generation: facts.topology_generation,
+            facts_sequence: facts.sequence,
+            anchor,
+            checkpoint: journal.checkpoint()?.clone(),
+            bindings: verified.bindings,
+            issues,
+        },
+        verified.recent,
+    ))
 }
 
 /// Only the helper may ask for a receipt fence. The reply contains
@@ -183,10 +189,17 @@ async fn follow(
     loop {
         let start = Instant::now();
         match evidence(site, profile, &mut journal, &mut episodes) {
-            Ok(batch) => {
+            Ok((batch, recent)) => {
                 let stamp = (batch.anchor.boot_ms, batch.checkpoint.cursor);
                 if sent != Some(stamp) {
-                    let send = notify(server, Update::Evidence(Box::new(batch)), budget);
+                    let send = notify(
+                        server,
+                        Update::Evidence {
+                            batch: Box::new(batch),
+                            recent,
+                        },
+                        budget,
+                    );
                     Continuity::during(listener, &mut journal, profile, send).await??;
                     sent = Some(stamp);
                 }

@@ -308,6 +308,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Never present the last successful prediction as current after a
+    /// failed publication or withdrawal. This does not move a watermark.
+    pub fn clear_predictions(&mut self) -> bool {
+        let had_grants = !self.previous.is_empty();
+        self.previous.clear();
+        self.fence = self.fence.saturating_add(1);
+        had_grants
+    }
+
     pub fn disconnect(&mut self) -> Result<(), Error> {
         self.advance()?;
         self.collection = None;

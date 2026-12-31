@@ -1,5 +1,13 @@
 use crate::{Failure, MAX_CONFIG, RECONCILER, Result, config, identity, output, read};
+mod comparison;
+mod joins;
+use crate::reader::Progress;
 use clap::{Parser, Subcommand};
+use comparison::Comparison;
+use linux::writer::{Outcome, Readback};
+use policy::timing::Timing;
+use std::hash::{BuildHasher, Hash, RandomState};
+
 use linux::{clock, files, ipc};
 use policy::decision::Contribution;
 use reconcile::{
@@ -30,6 +38,17 @@ enum Command {
         #[arg(long)]
         cursor: Option<String>,
     },
+    /// Inspect recent logins and their placement, accounting and eligibility.
+    Admissions {
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Compare ordered flows against one owner revision and current evidence.
+    Compare {
+        file: PathBuf,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Read the bounded, redacted history of reconciliation outcomes.
     Audit {
         #[arg(long)]
@@ -46,6 +65,15 @@ enum Command {
 pub(crate) enum Query {
     Health {},
     Grants {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    Admissions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    Compare {
+        input: Comparison,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
@@ -72,7 +100,17 @@ pub(crate) struct Health {
     pub failures: u64,
     pub last_failure: Option<(u64, String)>,
     pub duration_ms: u64,
-    pub next_retry_ms: u64,
+    pub timing: Timing,
+    pub owner_revision: String,
+    pub reader_failure: Option<Progress>,
+    pub last_directory_ms: Option<u64>,
+    pub last_collection_ms: Option<u64>,
+    pub inspection: Option<Readback>,
+    pub withdrawal_ms: Option<u64>,
+    pub last_invalidation: Option<(u64, String)>,
+    joins: joins::Joins,
+    pins: RandomState,
+    omitted: u64,
     pub pending: usize,
     revision: u64,
     grants_version: u64,
@@ -84,7 +122,7 @@ fn grant_summary(grant: &Contribution) -> Value {
         "revision":grant.provenance.revision,"device":grant.device,
         "episode":grant.provenance.episode.ownership_generation,
         "direction":grant.rule.direction(),"service":grant.rule.service(),
-        "peer":grant.rule.peer(),"deadline":grant.deadline,"observed_match":"unknown"})
+        "peer":grant.rule.peer(),"deadline":grant.deadline,"risks":grant.rule.warnings(),"observed_match":"unknown"})
 }
 
 fn page(
@@ -118,6 +156,10 @@ fn page(
 }
 
 impl Health {
+    fn pin(&self, value: impl Hash) -> u64 {
+        // Cursors are deliberately local to one daemon lifetime and view.
+        self.pins.hash_one(value)
+    }
     pub fn record(&mut self, reason: &str, failed: bool) {
         let now = clock::sample();
         if failed {
@@ -131,13 +173,14 @@ impl Health {
         self.revision = self.revision.saturating_add(1);
         if self.audit.len() == RETAIN {
             self.audit.pop_front();
+            self.omitted = self.omitted.saturating_add(1);
         }
         self.audit
             .push_back(json!({"at_ms":now.utc_ms,"reason":reason,"failed":failed,
             "desired":self.desired,"inspected":self.inspected,"count":self.report.contributions}));
     }
     pub fn changed(&mut self) {
-        self.grants_version = self.grants_version.saturating_add(1);
+        self.grants_version = self.grants_version.wrapping_add(1);
     }
     pub fn answer(&self, mode: Mode, engine: &Engine, query: Query) -> Value {
         let now = clock::sample();
@@ -146,34 +189,79 @@ impl Health {
             Query::Health {} => {
                 let batch = engine.batch();
                 let directory = engine.snapshot();
+                let remaining = self
+                    .inspection
+                    .as_ref()
+                    .map(|i| i.remaining_ms.saturating_sub(age(i.inspected_ms)));
+                let installation = match self.inspection.as_ref().map(|i| i.outcome) {
+                    _ if mode == Mode::Shadow => "read_only",
+                    Some(Outcome::Empty) => "verified_empty",
+                    Some(Outcome::Verified) if self.clock_trusted && remaining > Some(0) => {
+                        "verified"
+                    }
+                    _ => "unverified",
+                };
                 let state = match self.reason.as_str() {
-                    "verified" | "predicted" => "healthy",
                     "initializing" | "waiting" | "clock_untrusted" => "waiting",
                     "installation_unverified" | "ipc_timeout" | "ipc_transport" => "unverified",
+                    _ if installation == "unverified" && mode == Mode::Enforce => "unverified",
+                    _ if self.reader_failure.is_some()
+                        || directory
+                            .is_some_and(|d| age(d.started_ms()) >= self.timing.lifetime_ms) =>
+                    {
+                        "degraded"
+                    }
+                    "verified" | "predicted" => "healthy",
                     _ => "degraded",
                 };
-                json!({
+                let retry = self
+                    .reader_failure
+                    .map(|p| p.retry_boot_ms.saturating_sub(now.boot_ms))
+                    .or_else(|| {
+                        directory
+                            .map(|d| self.timing.directory_ms.saturating_sub(age(d.started_ms())))
+                    });
+                let next_end = engine
+                    .current()
+                    .iter()
+                    .map(|c| c.deadline.remaining(now))
+                    .min();
+                let mut view = json!({
                     "schema":1,"mode":mode,"state":state,"reason":self.reason,
+                    "owner_revision":self.owner_revision,
                     "sampled_ms":now.utc_ms,"clock_trusted":self.clock_trusted,
-                    "directory_age_ms":directory.map(|d|age(d.started_ms())),
-                    "collection_age_ms":batch.map(|b|age(b.anchor.utc_ms)),
+                    "last_directory_ms":self.last_directory_ms,"last_collection_ms":self.last_collection_ms,
+                    "directory_age_ms":self.last_directory_ms.map(age),
+                    "collection_age_ms":self.last_collection_ms.map(age),
+                    "reader_failure":self.reader_failure,"retry_ms":retry,
                     "evidence_issues":batch.map(|b|&b.issues),"bindings":batch.map(|b|b.bindings.len()),
                     "desired":self.desired,"submitted":self.submitted,"acknowledged":self.acknowledged,
                     "inspected":self.inspected,"inspection_age_ms":self.inspected_ms.map(age),
+                    "inspection_ms":self.inspected_ms,"installation":installation,
+                    "inspection":self.inspection,"remaining_ms":remaining,"next_grant_expiry_ms":next_end,
                     "prediction_age_ms":self.generation_at_ms.map(age),"report":self.report,
                     "failures":self.failures,"last_failure":self.last_failure,
-                    "queue_depth":self.pending,"update_ms":self.duration_ms,"retry_ms":self.next_retry_ms,
+                    "queue_depth":self.pending,"update_ms":self.duration_ms,"withdrawal_ms":self.withdrawal_ms,
+                    "last_invalidation":self.last_invalidation,
                     "canaries":"unknown","orphaned_flows":"unknown","packet_observation":"unknown"
-                })
+                });
+                view["reconciler_resources"] = resources();
+                view
             }
-            Query::Audit { cursor } => page(
-                self.revision,
-                cursor,
-                self.audit.len(),
-                self.audit.iter().cloned(),
-            ),
+            Query::Admissions { cursor } => self.admissions(engine, cursor, now),
+            Query::Compare { input, cursor } => self.compare(mode, engine, input, cursor, now),
+            Query::Audit { cursor } => {
+                let mut result = page(
+                    self.pin(("audit", self.revision)),
+                    cursor,
+                    self.audit.len(),
+                    self.audit.iter().rev().cloned(),
+                );
+                result["omitted_older"] = self.omitted.into();
+                result
+            }
             Query::Grants { cursor } => page(
-                self.grants_version,
+                self.pin(("grants", self.grants_version)),
                 cursor,
                 engine.current().len(),
                 engine.current().iter().map(grant_summary),
@@ -183,6 +271,7 @@ impl Health {
                     return json!({"error":"invalid_case"});
                 }
                 let mut result = case.explain(engine.current(), now);
+                result["owner_revision"] = json!(self.owner_revision);
                 result["mode"] = json!(mode);
                 result["basis_input"] = json!("operator_supplied");
                 result["revision"] = json!(self.desired);
@@ -193,11 +282,38 @@ impl Health {
     }
 }
 
+fn resources() -> Value {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return json!("unknown");
+    };
+    let mut metrics = json!({});
+    for (key, field) in [
+        ("VmRSS:", "rss_kib"),
+        ("VmHWM:", "peak_rss_kib"),
+        ("Threads:", "threads"),
+    ] {
+        if let Some(value) = status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .and_then(|line| line.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            metrics[field] = value.into();
+        }
+    }
+    metrics
+}
+
 pub async fn start(options: Options) -> Result<()> {
     let config = config()?;
     let query = match options.command.unwrap_or(Command::Health) {
         Command::Health => Query::Health {},
         Command::Grants { cursor } => Query::Grants { cursor },
+        Command::Admissions { cursor } => Query::Admissions { cursor },
+        Command::Compare { file, cursor } => Query::Compare {
+            input: read(&file, MAX_CONFIG, None, false)?,
+            cursor,
+        },
         Command::Audit { cursor } => Query::Audit { cursor },
         Command::Explain { file } => Query::Explain {
             case: Box::new(read(&file, MAX_CONFIG, None, false)?),

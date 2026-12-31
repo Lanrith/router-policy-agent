@@ -98,7 +98,9 @@ pub struct Facts {
     pub after: Vec<PlacementProof>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, thiserror::Error)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize, thiserror::Error,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Issue {
     #[error("topology")]
@@ -222,12 +224,16 @@ impl Binding {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Verification {
+    pub recent: crate::radius::Recent,
     pub bindings: Vec<Binding>,
     pub issues: BTreeMap<Issue, usize>,
 }
 
 impl Verification {
-    fn record(&mut self, issue: Issue) {
+    fn record(&mut self, row: Option<usize>, issue: Issue) {
+        if let Some(index) = row {
+            self.recent.entries[index].issues.insert(issue);
+        }
         *self.issues.entry(issue).or_default() += 1;
     }
 }
@@ -364,7 +370,18 @@ pub fn verify(
     if facts.before.len() > 4096 || facts.after.len() > 4096 || facts.ownership.len() > 32_768 {
         return Err(Issue::Capacity);
     }
-    let mut result = Verification::default();
+    let mut result = Verification {
+        recent: replay.recent(),
+        ..Verification::default()
+    };
+    let rows: BTreeMap<_, _> = result
+        .recent
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.admission.accepted && !r.retired)
+        .map(|(idx, r)| (r.admission.id.clone(), idx))
+        .collect();
     let mut macs = BTreeSet::new();
     let mut keys = BTreeSet::new();
     let mut conflict_macs = BTreeSet::new();
@@ -393,15 +410,20 @@ pub fn verify(
             disputed.insert(key);
         }
     }
-    for session in replay.sessions() {
+    for session in replay.observed_sessions() {
         let login = &session.admission;
+        let row = rows.get(&login.id).copied();
+        let eligible = login.source == Some(crate::radius::Source::Upstream);
+        if !eligible && row.is_none() {
+            continue;
+        }
         if conflict_macs.contains(&login.mac) || conflict_keys.contains(&login.device_key) {
-            result.record(Issue::DuplicateSession);
+            result.record(row, Issue::DuplicateSession);
             continue;
         }
         let id = login.id.as_str();
         let (Some(Some(first)), Some(Some(last))) = (before.get(id), after.get(id)) else {
-            result.record(Issue::Placement);
+            result.record(row, Issue::Placement);
             continue;
         };
         let network = match (
@@ -412,27 +434,34 @@ pub fn verify(
                 a
             }
             (Err(issue), _) | (_, Err(issue)) => {
-                result.record(issue);
+                result.record(row, issue);
                 continue;
             }
             _ => {
-                result.record(Issue::Placement);
+                result.record(row, Issue::Placement);
                 continue;
             }
         };
+        if let Some(index) = row {
+            result.recent.entries[index].verified_network = Some(network.link.network.clone());
+        }
+        // A local or cached admission can be diagnosed, never compiled.
+        if !eligible {
+            continue;
+        }
         let Some(claims) = owners.get(id) else {
-            result.record(Issue::MissingOwnership);
+            result.record(row, Issue::MissingOwnership);
             continue;
         };
         for owner in claims {
             if disputed.contains(&(owner.link.routing_domain, owner.address)) {
-                result.record(Issue::DisputedOwnership);
+                result.record(row, Issue::DisputedOwnership);
                 continue;
             }
             let evidence = vec![session.observed, first.observed, last.observed];
             match verify_address(session, network, owner, evidence, now, profile) {
                 Ok(binding) => result.bindings.push(binding),
-                Err(issue) => result.record(issue),
+                Err(issue) => result.record(row, issue),
             }
         }
     }

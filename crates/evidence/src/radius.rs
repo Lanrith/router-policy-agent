@@ -1,7 +1,9 @@
 //! Replay the local admission and accounting stream. Only Journal authenticates
 //! provenance in service operation. Replay itself has no I/O or ambient clock.
 mod journal;
+mod recent;
 pub use journal::{Authority, Journal, JournalError, Position};
+pub use recent::{MAX_RECENT, Reading, Recent};
 
 use crate::{Mac, digest, identifier};
 use policy::timing::{Clock, Observation, accounting_time};
@@ -211,6 +213,8 @@ pub struct Replay {
     // A collector restart must establish its own baseline.
     changed: u64,
     seen: VecDeque<String>,
+    recent: VecDeque<Reading>,
+    omitted: u64,
     epochs: BTreeMap<String, u64>,
     down: BTreeSet<String>,
     admissions: BTreeMap<String, Decision>,
@@ -241,6 +245,8 @@ impl Replay {
             checkpoint,
             changed: 0,
             seen: VecDeque::new(),
+            recent: VecDeque::new(),
+            omitted: 0,
             epochs: BTreeMap::new(),
             down: BTreeSet::new(),
             admissions: BTreeMap::new(),
@@ -268,12 +274,18 @@ impl Replay {
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = &Session> {
+        self.observed_sessions()
+            .filter(|session| session.admission.source == Some(Source::Upstream))
+    }
+
+    /// Authenticated accounting may establish placement for an admission
+    /// which can never contribute policy. Keep it out of positive bindings.
+    pub(crate) fn observed_sessions(&self) -> impl Iterator<Item = &Session> {
         self.sessions.values().filter(|session| {
             self.valid
                 && session.coherent
                 && session.receipt_ms >= self.restart_ms
                 && session.observed.observed_ms >= self.restart_ms
-                && session.admission.source == Some(Source::Upstream)
         })
     }
 
@@ -336,7 +348,13 @@ impl Replay {
             _ => false,
         };
         let outcome = match &frame.event {
-            Event::Admission(login) => self.admit(frame, login, now)?,
+            Event::Admission(login) => {
+                let result = self.admit(frame, login, now)?;
+                if result != Outcome::Duplicate {
+                    self.remember(frame, login);
+                }
+                result
+            }
             Event::Start(report) | Event::Interim(report) => self.account(frame, report, now)?,
             Event::Stop {
                 admission_id,

@@ -1,4 +1,5 @@
 //! Fixed service roles. Offline commands cannot acquire a writer capability.
+#![recursion_limit = "256"]
 use clap::Parser;
 use linux::files;
 use policy::strict;
