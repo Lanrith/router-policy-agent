@@ -1,9 +1,17 @@
-//! Parse once without serde_json::Value's last-key-wins semantics.
+//! Check the JSON grammar before decoding directly into a typed value.
+//! Keep only keys from open maps in memory. No intermediate tree is
+//! needed for a full directory snapshot or a writer transaction.
 use serde::de::{self, Deserialize, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::fmt;
+use std::{borrow::Cow, collections::BTreeSet};
 
-struct Unique(Value);
+#[derive(serde::Deserialize)]
+struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
+struct Unique {
+    object: bool,
+}
 
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
@@ -20,37 +28,34 @@ impl<'de> Visitor<'de> for Json {
         f.write_str("JSON with unique object keys, no nulls and only integer numbers")
     }
 
-    fn visit_bool<E>(self, value: bool) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_bool<E>(self, _: bool) -> Result<Unique, E> {
+        Ok(Unique { object: false })
     }
-    fn visit_i64<E>(self, value: i64) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_i64<E>(self, _: i64) -> Result<Unique, E> {
+        Ok(Unique { object: false })
     }
-    fn visit_u64<E>(self, value: u64) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_u64<E>(self, _: u64) -> Result<Unique, E> {
+        Ok(Unique { object: false })
     }
-    fn visit_str<E>(self, value: &str) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_str<E>(self, _: &str) -> Result<Unique, E> {
+        Ok(Unique { object: false })
     }
-    fn visit_string<E>(self, value: String) -> Result<Unique, E> {
-        Ok(Unique(value.into()))
+    fn visit_string<E>(self, _: String) -> Result<Unique, E> {
+        Ok(Unique { object: false })
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut input: A) -> Result<Unique, A::Error> {
-        let mut values = Vec::new();
-        while let Some(Unique(value)) = input.next_element()? {
-            values.push(value);
-        }
-        Ok(Unique(Value::Array(values)))
+        while input.next_element::<Unique>()?.is_some() {}
+        Ok(Unique { object: false })
     }
     fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Unique, A::Error> {
-        let mut fields = Map::new();
-        while let Some(key) = input.next_key::<String>()? {
-            if fields.contains_key(&key) {
+        let mut fields = BTreeSet::new();
+        while let Some(Key(key)) = input.next_key::<Key<'de>>()? {
+            if !fields.insert(key) {
                 return Err(de::Error::custom("duplicate field"));
             }
-            fields.insert(key, input.next_value::<Unique>()?.0);
+            input.next_value::<Unique>()?;
         }
-        Ok(Unique(Value::Object(fields)))
+        Ok(Unique { object: true })
     }
 }
 
@@ -66,16 +71,38 @@ pub enum Error {
 
 /// Wire formats exclude null. Omit absent optionals when serializing.
 pub fn object(bytes: &[u8], limit: usize) -> Result<Value, Error> {
-    if bytes.len() > limit {
-        return Err(Error::Size);
-    }
-    let Unique(value) = serde_json::from_slice(bytes).map_err(|_| Error::Syntax)?;
-    if !value.is_object() {
-        return Err(Error::Shape);
-    }
-    Ok(value)
+    decode(bytes, limit)
 }
 
 pub fn decode<T: DeserializeOwned>(bytes: &[u8], limit: usize) -> Result<T, Error> {
-    serde_json::from_value(object(bytes, limit)?).map_err(|_| Error::Shape)
+    if bytes.len() > limit {
+        return Err(Error::Size);
+    }
+    let checked: Unique = serde_json::from_slice(bytes).map_err(|_| Error::Syntax)?;
+    if !checked.object {
+        return Err(Error::Shape);
+    }
+    serde_json::from_slice(bytes).map_err(|_| Error::Shape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t02_borrowed_and_escaped_keys_have_identical_identity() {
+        for bad in [
+            br#"{"x":1,"\u0078":2}"#.as_slice(),
+            br#"{"top":[{"\u0061":true,"a":false}]}"#,
+            br#"{"a":[null]}"#,
+            br#"{"a":{"n":1e3}}"#,
+            br#"{"a":0}{}"#,
+        ] {
+            assert_eq!(object(bad, bad.len()), Err(Error::Syntax));
+        }
+        let data = br#"{"a":[{"x":1},{"\u0078":2}]}"#;
+        assert_eq!(object(data, data.len()).unwrap()["a"][1]["x"], 2);
+        assert_eq!(object(data, data.len() - 1), Err(Error::Size));
+        assert_eq!(object(b"[]", 2), Err(Error::Shape));
+    }
 }

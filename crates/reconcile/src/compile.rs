@@ -11,7 +11,7 @@ use policy::{
 };
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -56,21 +56,28 @@ struct Parsed {
 /// survives a recomputation, even when no directory data has changed.
 pub(crate) struct Directory {
     pub snapshot: Snapshot,
-    groups: Vec<Parsed>,
+    groups: Vec<Arc<Parsed>>,
 }
 
 impl Directory {
     pub fn new(snapshot: Snapshot) -> Self {
+        // Only byte-identical documents of the same variant share an AST.
+        // Membership, group identity, applicability and time stay independent.
+        let mut parsed = HashMap::new();
         let groups = snapshot
             .records()
             .groups
             .iter()
-            .map(|g| Parsed {
-                revision: g.document.revision(),
-                rules: g
-                    .document
-                    .parse()
-                    .map(|group| group.rules().iter().cloned().map(Arc::new).collect()),
+            .map(|g| {
+                Arc::clone(parsed.entry(&g.document).or_insert_with(|| {
+                    Arc::new(Parsed {
+                        revision: g.document.revision(),
+                        rules: g
+                            .document
+                            .parse()
+                            .map(|group| group.rules().iter().cloned().map(Arc::new).collect()),
+                    })
+                }))
             })
             .collect();
         Self { snapshot, groups }

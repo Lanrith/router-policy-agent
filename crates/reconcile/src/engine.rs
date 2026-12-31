@@ -69,6 +69,9 @@ pub struct Proposal {
 impl Proposal {
     pub fn surviving(&self) -> impl Iterator<Item = &Contribution> {
         self.desired.iter().filter(|grant| {
+            if self.replacements.is_empty() {
+                return true;
+            }
             let Location::Network { link, .. } = &grant.device.location else {
                 return false;
             };
