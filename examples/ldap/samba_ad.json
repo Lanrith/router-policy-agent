@@ -5,29 +5,29 @@
   "endpoint": "192.0.2.12:636",
   "server_name": "directory2.example.test",
   "transport": "ldaps",
-  "bind_dn": "cn=policy-reader,ou=services,dc=example,dc=test",
+  "bind_dn": "CN=policy-reader,CN=Users,DC=example,DC=test",
   "mapping": {
     "devices": {
-      "dn": "ou=Users,dc=example,dc=test",
+      "dn": "OU=Devices,DC=example,DC=test",
       "scope": "subtree",
       "class": "user"
     },
     "groups": {
-      "dn": "ou=Groups,dc=example,dc=test",
+      "dn": "OU=Policies,DC=example,DC=test",
       "scope": "subtree",
       "class": "group"
     },
     "id": "objectGUID",
     "enrollment": {
-      "name": "extensionAttribute1",
+      "name": "employeeType",
       "value": "mab"
     },
-    "key": "macAddress",
-    "mac": "macAddress",
+    "key": "telephoneNumber",
+    "mac": "telephoneNumber",
     "active": "userAccountControl",
     "members": "member",
     "backlinks": "memberOf",
-    "policy": "extensionAttribute2"
+    "policy": "description"
   },
   "page_size": 500,
   "timeout_ms": 10000,

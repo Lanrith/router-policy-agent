@@ -173,7 +173,8 @@ def verify_profile(path, config, reader):
                     {
                         "transport": transport,
                         "page_size": page,
-                        "provider": config["provider"],
+                        "directory_server": "samba_ad",
+                        "reader_profile": config["provider"],
                         "complete": True,
                     }
                 ),
@@ -182,6 +183,33 @@ def verify_profile(path, config, reader):
         check(
             path, {**cfg, "server_name": "incorrect.example.test"}, None, reader=reader
         )
+    return digest
+
+
+def verify_interoperability(path, config, reader):
+    # This exercises the Microsoft profile against a second implementation
+    # of the AD protocol. A Microsoft AD run remains a separate release gate.
+    example = json.loads((ROOT / "examples/ldap/microsoft_ad.json").read_text())
+    for name in ("id", "active", "members", "backlinks"):
+        verify(
+            example["mapping"][name] == config["mapping"][name], "AD schema mismatch"
+        )
+    profile = config | {"issuer": example["issuer"], "provider": example["provider"]}
+    expected = verify_profile(path, config, reader)
+    observed = verify_profile(path, profile, reader)
+    verify(observed == expected, "AD profiles disagree about direct membership")
+    print(
+        json.dumps(
+            {
+                "test": "T03",
+                "directory_server": "samba_ad",
+                "reader_profile": "microsoft_ad",
+                "interoperability_only": True,
+                "microsoft_ad_tested": False,
+            }
+        ),
+        flush=True,
+    )
 
 
 def run_samba(path, options):
@@ -232,27 +260,16 @@ def run_samba(path, options):
         )
     )
     db = result.samdb
-    base = str(db.domain_dn())
     populate(db, password)
     db.newuser("policy-reader", reader)
     config = json.loads((ROOT / "examples/ldap/samba_ad.json").read_text())
     config.update(
-        bind_dn=f"CN=policy-reader,CN=Users,{base}",
         server_name=hostname,
         endpoint="127.0.0.1:636",
         replica_lag_ms=0,
         page_size=2,
         timeout_ms=4800,
     )
-    fields = config["mapping"]
-    fields.update(
-        enrollment={"name": "employeeType", "value": "mab"},
-        mac="telephoneNumber",
-        key="telephoneNumber",
-        policy="description",
-    )
-    fields["devices"]["dn"] = f"OU=Devices,{base}"
-    fields["groups"]["dn"] = f"OU=Policies,{base}"
     with (path / "server-output").open("w") as output:
         daemon = subprocess.Popen(
             ["samba", "-i", "-M", "single", "-s", conf],
@@ -272,7 +289,7 @@ def run_samba(path, options):
             ):
                 print("Samba test TLS", peer.version())
             repeated_cookie(path, config, binary)
-            verify_profile(path, config, binary)
+            verify_interoperability(path, config, binary)
             new = password()
             (path / "bind").write_text(new)
             verify(
