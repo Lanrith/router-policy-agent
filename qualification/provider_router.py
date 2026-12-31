@@ -226,4 +226,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from qualification.diagnostics import checked_main
+
+    checked_main(main)

@@ -59,3 +59,25 @@ class FailureTests(unittest.TestCase):
             1, ["private-argument"], output="private-output", stderr="private-error"
         )
         self.assertEqual(summary(error), {"failure": "child_failed", "locations": []})
+
+    def test_provider_failure_exits_without_printing_private_data(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        from qualification.diagnostics import checked_main
+
+        def incomplete():
+            raise AssertionError({"private": "sensitive"})
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            redirect_stdout(out),
+            redirect_stderr(err),
+            self.assertRaises(SystemExit) as stop,
+        ):
+            checked_main(incomplete)
+        self.assertEqual(stop.exception.code, 1)
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(json.loads(out.getvalue())["failure"], "assertion")
+        self.assertNotIn("sensitive", out.getvalue())
+        self.assertNotIn("private", out.getvalue())

@@ -33,3 +33,12 @@ def summary(error):
 def report(error):
     # No exception text, command arguments, locals, source lines or journals.
     print(json.dumps(summary(error)), flush=True)
+
+
+def checked_main(main):
+    """Stop on the first failed check without forwarding private exception text."""
+    try:
+        main()
+    except Exception as error:
+        report(error)
+        raise SystemExit(1) from error

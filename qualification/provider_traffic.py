@@ -21,18 +21,21 @@ def sensor(peers, expected=True):
         9001 not in path or (SERVICE in path) != expected
         for path in [received, replies]
     ):
-        raise AssertionError(
-            (
-                "independent service",
-                token,
-                received,
-                replies,
-                expected,
-                k.now(),
-                service.health(),
-                k.request(service.STATUS, {"query": "audit"}, 0),
-            )
+        print(
+            json.dumps(
+                {
+                    "failed_control": {
+                        "static_request": 9001 in received,
+                        "static_reply": 9001 in replies,
+                        "expected": expected,
+                        "service_request": SERVICE in received,
+                        "service_reply": SERVICE in replies,
+                    }
+                }
+            ),
+            flush=True,
         )
+        raise AssertionError("independent service")
 
 
 class Evidence:
@@ -171,7 +174,7 @@ class Monitor:
                 break
             time.sleep(0.075)
         else:
-            raise AssertionError(("directory change", name, attempt, state))
+            raise AssertionError("directory change")
         completed = state["directory_completed_ms"]
         require(
             visible

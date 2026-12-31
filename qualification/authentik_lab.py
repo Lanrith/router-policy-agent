@@ -429,4 +429,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from diagnostics import checked_main
+
+    checked_main(main)
