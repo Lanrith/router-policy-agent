@@ -52,6 +52,10 @@ def directory(enabled=True, count=1):
         if enabled
         else [],
     }
+    submit(records)
+
+
+def submit(records):
     snapshot = dict(
         schema=1,
         issuer="testing",
@@ -397,7 +401,8 @@ def main():
             fence = "/run/router-policy-collector/continuity.sock"
             confirmation = k.request(fence, proof, k.USERS["helper"])
             require(
-                confirmation and confirmation["cursor"] == proof["cursor"] + 1,
+                confirmation
+                and confirmation["unchanged"]["cursor"] == proof["cursor"] + 1,
                 "receipt confirmation",
             )
             try:
@@ -425,7 +430,7 @@ def main():
             t0 = time.monotonic()
             emit("stop", dict(admission_id=ID, session_id=SESSION))
             require(
-                k.request(fence, proof, k.USERS["helper"]) is None,
+                k.request(fence, proof, k.USERS["helper"]) == {"superseded": {}},
                 "unseen stop crossed fence",
             )
             wait_for(

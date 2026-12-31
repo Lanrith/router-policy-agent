@@ -185,6 +185,9 @@ impl Health {
     pub fn answer(&self, mode: Mode, engine: &Engine, query: Query) -> Value {
         let now = clock::sample();
         let age = |ms| now.utc_ms.saturating_sub(ms);
+        if self.reason == "superseded" && !matches!(query, Query::Health {} | Query::Audit { .. }) {
+            return json!({"error":"superseded","restart":true});
+        }
         match query {
             Query::Health {} => {
                 let batch = engine.batch();

@@ -1,6 +1,6 @@
 use crate::{
-    COLLECTOR, Failure, HELPER, MAX_BATCH, MAX_CONFIG, RECONCILER, Result, event, identity, read,
-    service,
+    COLLECTOR, Failure, HELPER, MAX_BATCH, MAX_CONFIG, RECONCILER, Result, collector::Fence, event,
+    identity, read, service,
 };
 use clap::{Parser, Subcommand};
 use linux::{
@@ -105,7 +105,7 @@ impl Proof {
             // The writer has no permission to read the journal payload.
             // Ask its separately authenticated collector for proof that
             // every intervening frame was a harmless Interim-Update.
-            let proof: Option<evidence::radius::Position> = tokio::runtime::Handle::current()
+            let proof: Fence = tokio::runtime::Handle::current()
                 .block_on(ipc::request(
                     ipc::CONTINUITY,
                     self.collector,
@@ -115,7 +115,8 @@ impl Proof {
                     Duration::from_millis(100),
                 ))
                 .map_err(|_| Error::Generation)?;
-            if !proof.is_some_and(|p| p.epoch == position.epoch && p.cursor >= head) {
+            if !matches!(proof, Fence::Unchanged(p) if p.epoch == position.epoch && p.cursor >= head)
+            {
                 // The producer advanced during this proposal. The old
                 // guard predates that receipt and is never extended here.
                 return Err(Error::Superseded);

@@ -132,6 +132,15 @@ fn evidence(
     ))
 }
 
+// A negative response must still be a strict object. JSON null is not
+// a frame and would turn a routine supersession into a transport failure.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Fence {
+    Unchanged(Position),
+    Superseded {},
+}
+
 /// Only the helper may ask for a receipt fence. The reply contains
 /// neither accounting records nor grant data. Run this small listener
 /// while awaiting reconciliation, so an in-flight update can be checked
@@ -167,9 +176,9 @@ impl Continuity {
             };
             let current = match journal.poll(Path::new(JOURNAL), clock::trusted(profile)?) {
                 Ok(replay) if replay.unchanged_since(&position) => {
-                    Some(Position::from(journal.checkpoint()?))
+                    Fence::Unchanged(Position::from(journal.checkpoint()?))
                 }
-                Ok(_) | Err(JournalError::Busy) => None,
+                Ok(_) | Err(JournalError::Busy) => Fence::Superseded {},
                 Err(error) => return Err(error.into()),
             };
             let _ = ipc::send(&mut client, &current, 512, budget).await;
@@ -264,5 +273,28 @@ pub async fn start(options: Options) -> Result<()> {
             Store::initialize(Path::new(HISTORY), epoch)?;
             Ok(())
         }
+    }
+}
+
+#[test]
+fn receipt_fence_is_a_strict_object_in_both_directions() {
+    use policy::strict::decode;
+    for reply in [
+        Fence::Superseded {},
+        Fence::Unchanged(Position {
+            epoch: "test".into(),
+            cursor: 2,
+        }),
+    ] {
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        assert_eq!(decode::<Fence>(&bytes, 512).unwrap(), reply);
+    }
+    for bytes in [
+        "null",
+        "{}",
+        r#"{"unchanged":null}"#,
+        r#"{"superseded":{"extra":3}}"#,
+    ] {
+        assert!(decode::<Fence>(bytes.as_bytes(), 512).is_err());
     }
 }
