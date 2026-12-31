@@ -231,58 +231,119 @@ def daemon(root):
             process.wait(timeout=10)
 
 
-def send(policy, packet, kind="auth", wifi=False):
-    address = policy["listeners"][0] + (":1812" if kind == "auth" else ":1813")
+class Exchange:
+    """Capture only timing, response type and counts on the synthetic NAS leg."""
+
+    def __init__(self, policy, kind, source):
+        self.source = source
+        self.target = (policy["listeners"][0], 1812 if kind == "auth" else 1813)
+        self.budget = policy["nas_retry_seconds"]
+        self.kind = kind
+
+    def relay(self, channel, duplicate):
+        channel.settimeout(self.budget)
+        request, client = channel.recvfrom(4096)
+        require(
+            client[0] == self.source and len(request) >= 20, "missing fixture request"
+        )
+        start = time.monotonic_ns()
+        channel.sendto(request, self.target)
+        if duplicate:
+            channel.sendto(request, self.target)
+        reply, server = channel.recvfrom(4096)
+        elapsed = time.monotonic_ns() - start
+        require(
+            elapsed < self.budget * 1_000_000_000, ("exceeded retry budget", elapsed)
+        )
+        require(
+            server == self.target and len(reply) >= 20 and reply[1] == request[1],
+            "unexpected RADIUS response",
+        )
+        require(len(reply) == int.from_bytes(reply[2:4], "big"), "bad reply length")
+        channel.sendto(reply, client)
+        print(
+            json.dumps(
+                {
+                    "test": "T12",
+                    "request": self.kind,
+                    "reply_code": reply[0],
+                    "duration_ns": elapsed,
+                    "budget_s": self.budget,
+                }
+            ),
+            flush=True,
+        )
+        if duplicate:
+            before = (JOURNAL / "cache").read_bytes()
+            time.sleep(0.03)
+            channel.sendto(request, self.target)
+            again, peer = channel.recvfrom(4096)
+            require(
+                peer == self.target and again == reply, "retransmit changed response"
+            )
+            require(before == (JOURNAL / "cache").read_bytes(), "retry extended cache")
+        channel.settimeout(0.02)
+        try:
+            channel.recvfrom(4096)
+        except TimeoutError:
+            return
+        raise AssertionError("unexpected additional RADIUS exchange")
+
+
+def send(policy, packet, kind="auth", wifi=False, duplicate=False):
+    require(
+        os.getpid() == 1 or os.environ.get("POLICY_ISOLATED_TEST") == "yes",
+        "isolated only",
+    )
     source = WIFI if wifi else WIRED
-    start = time.monotonic()
-    result = subprocess.run(
-        [
+    exchange = Exchange(policy, kind, source)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
+        relay.bind((source, 0))
+        # radclient constructs and authenticates the messages. The local
+        # relay measures the actual datagrams, rejects extra requests and
+        # enforces the NAS budget independently of client timers or logs.
+        address = f"{source}:{relay.getsockname()[1]}"
+        command = [
             "/usr/bin/radclient",
             "-x",
             "-r",
-            "1",
+            "2",
             "-t",
-            "5",
+            str(exchange.budget + 1),
             address,
             kind,
             ("B" if wifi else "A") * 32,
-        ],
-        capture_output=True,
-        text=True,
-        input=packet
-        + "Message-Authenticator = 0x00\nPacket-Src-IP-Address = "
-        + source
-        + "\n",
-        timeout=8,
-    )
-    elapsed = time.monotonic() - start
-    response = [part for part in result.stdout.splitlines() if "Received " in part]
+        ]
+        with subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as client:
+            try:
+                client.stdin.write(
+                    packet
+                    + "Message-Authenticator = 0x00\nPacket-Src-IP-Address = "
+                    + source
+                    + "\n"
+                )
+                client.stdin.close()
+                client.stdin = None
+                exchange.relay(relay, duplicate)
+                output, _ = client.communicate(timeout=2)
+            finally:
+                if client.poll() is None:
+                    client.kill()
+    responses = [part for part in output.splitlines() if "Received " in part]
     require(
-        len(response) == 1,
-        (
-            kind,
-            "missing or duplicate NAS response",
-            result.returncode,
-            len(response),
-            len(result.stdout),
-            [
-                part.split(" ", 1)[0][:12]
-                for part in result.stdout.splitlines()
-                if not part.startswith((" ", "\t"))
-            ][:16],
-            [
-                line[:96]
-                for line in result.stdout.splitlines()
-                if "ERROR" in line or "Received " in line or "No reply" in line
-            ],
-            result.stderr[-200:],
-        ),
+        len(responses) == 1,
+        (kind, "client validation", client.returncode, len(responses)),
     )
-    require(elapsed < policy["nas_retry_seconds"], ("exceeded retry budget", elapsed))
-    return result.stdout.split("Received ", 1)[1]
+    return output.split("Received ", 1)[1]
 
 
-def login(policy, n, port, expected, vlan=None, ssid="", extra=""):
+def login(policy, n, port, expected, vlan=None, ssid="", extra="", duplicate=False):
     mac = f"02ABCDEF{n:04d}"
     fields = (
         f'User-Name = "{mac}"\nUser-Password = "{mac}"\nCalling-Station-Id = "{mac}"\n'
@@ -291,7 +352,7 @@ def login(policy, n, port, expected, vlan=None, ssid="", extra=""):
         fields += f"NAS-Port = {port}\n"
     if ssid:
         fields += f'Called-Station-Id = "02-00-00-00-00-01:{ssid}"\n'
-    output = send(policy, fields + extra, wifi=bool(ssid))
+    output = send(policy, fields + extra, wifi=bool(ssid), duplicate=duplicate)
     require(
         output.startswith("Access-" + expected),
         (n, port, ssid, expected, output.splitlines()[0]),
@@ -442,7 +503,15 @@ def main():
     proof("port-a")
     with reply_observer(), daemon(PROXY):
         with daemon(UPSTREAM):
-            success = login(policy, 1, 5, "Accept", 22)
+            success = login(policy, 1, 5, "Accept", 22, duplicate=True)
+            require(len(journal()) == 1, "duplicate admission")
+            require(
+                UPSTREAM.with_suffix(".log")
+                .read_text()
+                .count("Received Access-Request")
+                == 1,
+                "wrong upstream transaction count",
+            )
             account(policy, success)
             login(policy, 8, 5, "Accept", 22)
             limited = login(policy, 9, 5, "Accept", 22)
