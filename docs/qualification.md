@@ -49,6 +49,29 @@ update. Preserve the wall duration of every update and the competitor's
 CPU time. The numbers describe that host only. An unrelated packet loss or missed
 withdrawal still fails the target workload.
 
+## Test package installation and removal
+
+Use a clean checkout, the paired platform and a private directory for
+the rootless Podman image cache. After packaging, run the following
+with the local release directory in `PACKAGES`. Only the preparation
+step contacts a registry. It retrieves Lanrith's pinned Debian amd64
+builder image.
+
+~~~sh
+export DEBIAN_CACHE="$NEW_PRIVATE_CACHE"
+make lifecycle-prepare LANRITH="$LANRITH"
+make lifecycle LANRITH="$LANRITH" PACKAGES="$PACKAGES" > "$NEW_RECEIPT"
+~~~
+
+The T08 lifecycle test checks the package set, source commit and payload
+digests. It streams only the packages and two synthetic examples into a
+fresh, network-disabled container with no checkout mounts. It checks the
+seven commands and status alias, the inactive default and the absence of
+an arm record. Reinstallation and purge must preserve the independent
+configuration and disable marker. The receipt records the base, source,
+manifest and test payload digests. Keep the signed image upgrade, boot
+slot rollback and traffic tests separate.
+
 ## Boot the exact package payloads
 
 The guest tests need qemu-system-x86_64, e2fsprogs and a reviewed Lanrith
@@ -78,6 +101,13 @@ uses a disk. Its three kernels share one 48 MiB unlinked scratch file
 that disappears at the end of the run. The previous installation is
 represented by an inert profile. The signed prior boot slot still requires
 a separate image trial.
+
+The kernel and fault guests sample the actual element timers with
+independent, read-only libnftables contexts. They record the full interval
+from immediately before to immediately after each read. The entire
+inferred expiry interval must fit the original conservative bound. Busy
+TCP and UDP tests keep an unrelated permission and its replies live
+across that boundary.
 
 The platform writes `$WORK/evidence/policy-qualification.json` plus the
 input digest list, console and result for each suite. Keep all four kinds
@@ -192,7 +222,7 @@ Follow the entire linked procedure on the signed candidate as well.
 | [T05](policy-agent-specification.md#t05-time-concurrency-and-expiry) | Simulated clocks, commit fences, `faults`, `service` and routed edits bound eligibility, freezes, inspection and withdrawal. The kernel suite sends simultaneous UDP control and dynamic traffic across 64 consecutive bank switches. The kernel and fault suites measure busy TCP and UDP expiry under 2 s and 1.8 s guards. The final guard and a sibling permission remain live through the cutoff. | Instrument both directions at the final hop under the approved default and non-default loads. Include clock failure, suspend and resume. |
 | [T06](policy-agent-specification.md#t06-protocol-behavior) | `protocols`, `transports` and `kernel` exercise TCP, UDP, ICMP, SCTP, portless packets, fragments, extension headers and idle retirement. | Repeat with each physical offload setting and include path MTU feedback before and after retirement. |
 | [T07](policy-agent-specification.md#t07-real-translation-and-routing) | `translation`, `tunnel`, `owner_tunnel` cover NAT, changing prefixes, IPv6 ingress and actual TAYGA NAT64, NAT46 and chains. | Capture all legs of every configured path, aliases and protected endpoints. Verify real services and refusal points. Unknown mappings cannot count as supported. |
-| [T08](policy-agent-specification.md#t08-fault-injection-and-lifecycle) | `owner`, `service`, `installed`, `faults` and `rollback` cover migration, installed systemd units, unsynchronized startup, failure, cold boots and emergency withdrawal. State tests exercise interrupted writes. | Exercise actual A/B images, real sleep lifecycle, power loss, filesystem limits, management availability and uninstall under traffic. |
+| [T08](policy-agent-specification.md#t08-fault-injection-and-lifecycle) | `owner`, `service`, `installed`, `faults` and `rollback` cover migration, installed systemd units, unsynchronized startup, failure, cold boots and emergency withdrawal. `make lifecycle` checks clean install, reinstall and purge. State tests exercise interrupted writes. | Exercise actual A/B images, real sleep lifecycle, power loss, filesystem limits, management availability and uninstall under traffic. |
 | [T09](policy-agent-specification.md#t09-connection-ownership) | `retirement` uses the system conntrack interface to distinguish foreign, unmarked, differently zoned and independent traffic at the same IP. | Check each actual zone, translated tuple and owner transfer. Dynamic entries expire naturally. No broad deletion is available. |
 | [T10](policy-agent-specification.md#t10-diagnostics-and-privileges) | `owner`, `service` and `installed` check offline review, shadow isolation, wrong UID, pagination, blocked consumers, interrupted delivery and observed residual flows. | Compare all operator answers to independent, time-aligned captures and canaries. Confirm permissions, redaction and resource limits on the installed image. |
 | [T11](policy-agent-specification.md#t11-capacity-and-endurance) | `make capacity`, overflow and withdrawal tests. The service guest fills the diagnostic queue and removes a grant during a complete, oversized update. It verifies both the survivor and the refusal of new traffic. The retirement guest uses an otherwise identical three-connection ceiling to check refusal across families with ordinary traffic still live. The offline reviewer recomputes unrounded metrics and rejects incomplete data. | Run maxima and one-over under contention. Measure all six 30-minute halves, equal warm-ups and the full 24-hour soak on each minimum hardware profile. |

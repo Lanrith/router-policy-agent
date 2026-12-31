@@ -14,6 +14,7 @@ from pathlib import Path
 from provider_changes import CHANGES, MONITOR, VIEW, policy
 from provider_driver import add_router_options, fixtures, routed
 from providers import ROOT, certificates, verify
+from rootless import Rootless
 
 # Pin Linux amd64 manifests, including the ephemeral database. Only the
 # explicit prepare step is allowed to retrieve images from a registry.
@@ -38,59 +39,10 @@ def wait_for(check, seconds, label):
     raise RuntimeError("Fixture startup failed for " + label)
 
 
-class Lab:
+class Lab(Rootless):
     def __init__(self, cache):
-        verify(os.geteuid() != 0, "Use a rootless user account")
-        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        verify(
-            cache.stat().st_uid == os.geteuid() and not cache.stat().st_mode & 0o077,
-            "Private lab cache required",
-        )
-        for name in ("home", "run", "tmp"):
-            (cache / name).mkdir(mode=0o700, exist_ok=True)
-        auth = cache / "registry-auth.json"
-        auth.write_text("{}")
-        self.env = {
-            "PATH": os.environ["PATH"],
-            "HOME": str(cache / "home"),
-            "XDG_RUNTIME_DIR": str(cache / "run"),
-            "REGISTRY_AUTH_FILE": str(auth),
-            "TMPDIR": str(cache / "tmp"),
-            "LANG": "C.UTF-8",
-        }
-        self.command = [
-            "podman",
-            "--root=" + str(cache / "storage"),
-            "--runroot=" + str(cache / "runtime"),
-            "--storage-driver=overlay",
-            "--events-backend=file",
-            "--cgroup-manager=cgroupfs",
-        ]
+        super().__init__(cache, "overlay")
         self.id = "test-policy-" + secrets.token_hex(8)
-        verify(
-            self.run("info", "--format", "{{.Host.Security.Rootless}}").strip()
-            == b"true",
-            "Rootless only",
-        )
-
-    def process(self, *args, data=None, timeout=120):
-        return subprocess.run(
-            self.command + list(args),
-            input=data,
-            capture_output=True,
-            env=self.env,
-            timeout=timeout,
-            check=False,
-        )
-
-    def run(self, *args, **kwargs):
-        result = self.process(*args, **kwargs)
-        # Never copy provider errors or container logs to a build record.
-        verify(
-            result.returncode == 0,
-            ("provider operation failed", args[0], result.returncode),
-        )
-        return result.stdout
 
     def images(self, prepare):
         for name, image in IMAGES.items():

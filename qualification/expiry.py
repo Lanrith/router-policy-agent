@@ -1,12 +1,13 @@
 """Observe evidence cutoffs while the independent guard and controls stay live."""
 
+import ctypes
 import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from qualification import kernel as k
-from qualification.network import ask, require, run
+from qualification.network import ask, require
 
 MARGIN_MS = 50
 PORTS = ((4, 9011), (6, 9000))
@@ -16,11 +17,60 @@ def elapsed_ms():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
 
 
-def remaining(bank, name, kind="map"):
+class TimerReader:
+    """Bracket the read itself without cold-starting a process for each timer."""
+
+    def __init__(self):
+        self.lib = ctypes.CDLL("libnftables.so.1")
+        pointer = ctypes.c_void_p
+        for name, arguments, result in (
+            ("nft_ctx_new", [ctypes.c_uint32], pointer),
+            ("nft_ctx_free", [pointer], None),
+            ("nft_ctx_buffer_output", [pointer], ctypes.c_int),
+            ("nft_ctx_buffer_error", [pointer], ctypes.c_int),
+            ("nft_ctx_get_output_buffer", [pointer], ctypes.c_char_p),
+            ("nft_run_cmd_from_buffer", [pointer, ctypes.c_char_p], ctypes.c_int),
+        ):
+            function = getattr(self.lib, name)
+            function.argtypes = arguments
+            function.restype = result
+
+    def read(self, bank, name, kind):
+        require(
+            bank in ("a", "b")
+            and (
+                (kind == "set" and name in ("gate", "window"))
+                or (
+                    kind == "map"
+                    and name in ("open_from4", "match_from4", "open_to6", "match_to6")
+                )
+            ),
+            "unknown test timer",
+        )
+        command = f"list {kind} inet lanrith r3_{bank}_{name}\n".encode("ascii")
+        # A fresh context prevents a previous answer or cached object from
+        # satisfying a later read. Keep vendor diagnostics out of the console.
+        ctx = self.lib.nft_ctx_new(0)
+        require(ctx, "observer context")
+        try:
+            require(
+                self.lib.nft_ctx_buffer_output(ctx) == 0
+                and self.lib.nft_ctx_buffer_error(ctx) == 0,
+                "observer buffers",
+            )
+            require(self.lib.nft_run_cmd_from_buffer(ctx, command) == 0, "timer read")
+            raw = self.lib.nft_ctx_get_output_buffer(ctx)
+            require(raw and len(raw) <= 65536, "timer output")
+            return raw.decode("ascii")
+        finally:
+            self.lib.nft_ctx_free(ctx)
+
+
+def remaining(reader, bank, name, kind="map"):
     # Debian's JSON renderer rounds subsecond remainders to zero.
     # Parse only the time fields from the default rendering. These test
     # objects never exceed one minute and must have an expiry on each key.
-    report = run("nft", "list", kind, "inet", "lanrith", f"r3_{bank}_{name}")
+    report = reader.read(bank, name, kind)
     values = []
     for field in re.findall(r"\bexpires\s+(\w+)", report):
         match = re.fullmatch(r"(?:(\d+)s)?(?:(\d+)ms)?", field)
@@ -31,19 +81,20 @@ def remaining(bank, name, kind="map"):
     return values
 
 
-def active_bank():
-    active = [bank for bank in "ab" if remaining(bank, "gate", "set")]
+def active_bank(reader):
+    active = [bank for bank in "ab" if remaining(reader, bank, "gate", "set")]
     require(len(active) == 1, "expected exactly one active gate")
     return active[0]
 
 
 def inspect(cutoff):
     """Prove the original evidence cutoff outlasts the initial guard."""
-    bank = active_bank()
+    reader = TimerReader()
+    bank = active_bank(reader)
     for side in ("from4", "to6"):
         for role in ("open", "match"):
             start = elapsed_ms()
-            values = sorted(remaining(bank, f"{role}_{side}"))
+            values = sorted(remaining(reader, bank, f"{role}_{side}"))
             finish = elapsed_ms()
             require(
                 len(values) == (2 if side == "to6" else 1),
@@ -51,12 +102,26 @@ def inspect(cutoff):
             )
             if side == "to6":
                 require(start + values[-1] > cutoff + 5_000, "premature sibling expiry")
+            print(
+                json.dumps(
+                    {
+                        "test": "T05",
+                        "step": "timer",
+                        "side": side,
+                        "role": role,
+                        "read_ms": finish - start,
+                        "earliest_ms_before": cutoff - (start + values[0]),
+                        "latest_ms_before": cutoff - (finish + values[0]),
+                    }
+                ),
+                flush=True,
+            )
             require(
                 cutoff - 3 * MARGIN_MS <= start + values[0]
                 and finish + values[0] <= cutoff,
                 "kernel permission outside its conservative expiry window",
             )
-    windows = remaining(bank, "window", "set")
+    windows = remaining(reader, bank, "window", "set")
     require(
         len(windows) == 1 and elapsed_ms() + windows[0] < cutoff - 3 * MARGIN_MS,
         "independent initial window missing",
@@ -130,8 +195,9 @@ def exercise(peers, first, withdrawal_ms):
     require(final and updates >= 2, "missing measured renewal")
     # No renewals occur from the boundary onward. A still-live final
     # window and a surviving sibling rule isolate the element deadline.
-    checked = active_bank()
-    require(remaining(checked, "window", "set"), "guard masked evidence expiry")
+    reader = TimerReader()
+    checked = active_bank(reader)
+    require(remaining(reader, checked, "window", "set"), "guard masked evidence expiry")
     require(
         min(last.values()) >= cutoff - 350,
         ("no busy flow near cutoff", [cutoff - value for value in last.values()]),
@@ -140,10 +206,12 @@ def exercise(peers, first, withdrawal_ms):
         _, _, delivered, replied = exchange(peers, family, port, 47203, 0.1)
         require(not delivered and not replied, "new exchange after expiry")
         controls += 1
-    require(remaining(checked, "gate", "set"), "earlier guard masked the cutoff")
+    require(
+        remaining(reader, checked, "gate", "set"), "earlier guard masked the cutoff"
+    )
     for side in ("from4", "to6"):
         for role in ("open", "match"):
-            survivors = remaining(checked, f"{role}_{side}")
+            survivors = remaining(reader, checked, f"{role}_{side}")
             require(
                 len(survivors) == int(side == "to6"),
                 "expired entry survived or sibling removed",

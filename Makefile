@@ -3,10 +3,11 @@ LANRITH ?= ../lanrith-rust
 VERSION ?= $(shell cat VERSION)
 WORK ?= target/qualification
 AUTHENTIK_CACHE ?= $(WORK)/authentik
+DEBIAN_CACHE ?= $(WORK)/debian
 SUITES ?= owner kernel differential retirement protocols service installed rollback directory radius radius_matrix access translation tunnel owner_tunnel session_reuse faults
 RPA_CASES ?= 65536
 
-.PHONY: build fmt check test lint security fuzz kernel integration capacity providers samba authentik-prepare authentik catalogue review-lab fixtures vm qualify qualify-providers package help
+.PHONY: build fmt check test lint security fuzz kernel integration capacity providers samba authentik-prepare authentik catalogue review-lab fixtures lifecycle-prepare lifecycle vm qualify qualify-providers package help
 ## build: Build the seven Rust commands for Linux
 build:
 	$(CARGO) build --locked --workspace --release
@@ -86,6 +87,15 @@ review-lab:
 ## fixtures: Generate the isolated synthetic router configuration
 fixtures:
 	python3 qualification/fixtures.py --lanrith "$(LANRITH)" --output "$(WORK)/fixtures"
+
+## lifecycle-prepare: Preload the paired Debian builder image in a private rootless cache
+lifecycle-prepare:
+	python3 qualification/package_lifecycle.py prepare --lanrith "$(LANRITH)" --cache "$(DEBIAN_CACHE)"
+
+## lifecycle: Install, reinstall and remove the exact packages without network or host mounts
+lifecycle:
+	@test -n "$(PACKAGES)"
+	@python3 qualification/package_lifecycle.py run --lanrith "$(LANRITH)" --cache "$(DEBIAN_CACHE)" --packages "$(PACKAGES)"
 
 ## vm: Run offline QEMU guests with a digest-pinned Debian base
 vm: build fixtures

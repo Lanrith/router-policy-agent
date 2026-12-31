@@ -54,7 +54,7 @@ jobs:
       - name: Prepare build tools and guest fixtures
         run: |
           sudo apt-get update
-          sudo apt-get install -y dpkg e2fsprogs iproute2 nftables util-linux qemu-system-x86 ldap-utils slapd python3-yaml python3-zstandard
+          sudo apt-get install -y dpkg e2fsprogs podman iproute2 nftables util-linux qemu-system-x86 ldap-utils slapd python3-yaml python3-zstandard
           rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
           cargo +1.101.0 install --locked cargo-audit --version 0.23.0
       - name: Check the locked workspace and build all three candidate packages
@@ -62,6 +62,14 @@ jobs:
         run: |
           make build check security
           python3 packaging/release.py --version "$(cat VERSION)" --output "$RUNNER_TEMP/packages"
+      - name: Preload the pinned Debian image for a rootless package check
+        working-directory: agent
+        run: make lifecycle-prepare LANRITH=../platform DEBIAN_CACHE="$RUNNER_TEMP/lifecycle"
+      - name: Check disabled installation, reinstall and removal in an offline container
+        working-directory: agent
+        run: |
+          make lifecycle LANRITH=../platform DEBIAN_CACHE="$RUNNER_TEMP/lifecycle" \
+            PACKAGES="$RUNNER_TEMP/packages" > "$RUNNER_TEMP/package-lifecycle.json"
       - name: Verify paired kernel objects and the example capacity profile
         working-directory: agent
         run: |
@@ -79,6 +87,7 @@ jobs:
           name: paired-policy-evidence
           path: |
             ${{ runner.temp }}/capacity.log
+            ${{ runner.temp }}/package-lifecycle.json
             ${{ runner.temp }}/evidence/
             ${{ runner.temp }}/packages/component-release.json
           if-no-files-found: warn
