@@ -116,7 +116,9 @@ impl Proof {
                 ))
                 .map_err(|_| Error::Generation)?;
             if !proof.is_some_and(|p| p.epoch == position.epoch && p.cursor >= head) {
-                return Err(Error::Generation);
+                // The producer advanced during this proposal. The old
+                // guard predates that receipt and is never extended here.
+                return Err(Error::Superseded);
             }
         }
         clock::trusted(self.profile).map_err(|_| Error::Clock)
@@ -194,6 +196,14 @@ async fn serve() -> Result<()> {
         (backend, serial, proof) = (next_backend, next_serial, next_proof);
         let result = match result {
             Ok(result) => result,
+            Err(Failure::Writer(Error::Superseded)) => Readback {
+                outcome: Outcome::Superseded,
+                revision: None,
+                inspected_ms: clock::sample().utc_ms,
+                entries: 0,
+                remaining_ms: 0,
+                unsupported: 0,
+            },
             Err(error) => {
                 if !inspect {
                     let _ = backend.clear();

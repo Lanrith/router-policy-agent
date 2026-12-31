@@ -168,6 +168,16 @@ impl Owner {
             let response = self.submit(Request::Publish(request)).await?;
             self.health.acknowledged = response.revision;
             let now = self.now()?;
+            if response.outcome == Outcome::Superseded {
+                // No activation took place. The previous lease still has
+                // its original cutoff. Reconcile the next collector frame
+                // without reporting the pending generation as installed.
+                self.health.inspection = None;
+                self.health.inspected = None;
+                self.health.inspected_ms = None;
+                self.health.record("superseded", false);
+                return Ok(());
+            }
             if response.outcome != Outcome::Verified
                 || response.revision != Some(revision)
                 || response.inspected_ms < anchor.utc_ms

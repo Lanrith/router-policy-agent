@@ -92,8 +92,8 @@ struct Active {
 }
 
 impl Active {
-    fn inspect(&self, margin: u64) -> Result<Readback> {
-        ensure(self.generation)?;
+    fn inspect_at(&self, expected_generation: u32, margin: u64) -> Result<Readback> {
+        ensure(expected_generation)?;
         let mut remaining_ms = u64::MAX;
         for role in GATES.into_iter().chain(WINDOWS).chain([Role::Revision]) {
             let start = clock::boot_ms();
@@ -119,7 +119,7 @@ impl Active {
             }
         }
         self.manifest.verify(self.bank, margin)?;
-        ensure(self.generation)?;
+        ensure(expected_generation)?;
         let now = clock::sample();
         remaining_ms = remaining_ms.min(self.until.saturating_sub(now.boot_ms + margin));
         if remaining_ms == 0 {
@@ -275,7 +275,7 @@ impl Backend {
     }
     pub fn inspect(&self) -> Result<Readback> {
         if let Some(active) = &self.current {
-            active.inspect(self.profile.timing().timer_error_ms)
+            active.inspect_at(self.seal.inspect()?, self.profile.timing().timer_error_ms)
         } else {
             empty(&self.seal)
         }
@@ -298,8 +298,12 @@ impl Backend {
         self.last = Some(request.revision);
         let generation = self.seal.inspect()?;
         let prior = self.current.as_ref();
-        if prior.is_some_and(|active| active.generation != generation) {
-            return Err(Error::Generation);
+        if let Some(active) = prior.filter(|active| active.generation != generation) {
+            // Owner lease updates and abandoned staging both advance the
+            // namespace generation. The immutable program was checked
+            // above. Revalidate the entire live manifest and both gates
+            // before allowing any old flow identity to cross that change.
+            active.inspect_at(generation, margin)?;
         }
         let prior = prior.filter(|active| active.until > now.boot_ms + 2 * margin);
         let plane = Plane::project(request, routes, now, prior.map(|a| &a.plane), issue)?;
@@ -344,8 +348,13 @@ impl Backend {
             return Err(Error::ActivationTimeout);
         }
         next.activate(margin, &condition, prior)?;
-        let inspected = next.inspect(margin)?;
-        check()?;
+        let inspected = next.inspect_at(next.generation, margin)?;
+        // Only pre-commit supersession can leave the previous installation
+        // untouched. An unsuccessful postcondition requires withdrawal.
+        check().map_err(|error| match error {
+            Error::Superseded => Error::Generation,
+            other => other,
+        })?;
         self.current = Some(next);
         Ok(inspected)
     }

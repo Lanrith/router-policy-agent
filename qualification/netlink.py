@@ -14,6 +14,7 @@ if [ "$2" != isolated_netlink ]; then
     ip link add lan0 type dummy
     ip link add lan1 type dummy
     nft add chain inet lanrith r3_fallback
+    nft 'add set inet lanrith owner_lease { type ipv4_addr; flags timeout; }'
 fi
 nft -f -
 exec env RPA_DISPOSABLE_NET=1 "$1" "$2" --ignored --nocapture

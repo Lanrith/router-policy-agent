@@ -152,6 +152,21 @@ fn isolated_publication() {
         Ok(token)
     };
     for i in 1..=5 {
+        if i == 2 {
+            let owned = std::process::Command::new("nft")
+                .args([
+                    "add",
+                    "element",
+                    "inet",
+                    "lanrith",
+                    "owner_lease",
+                    "{ 192.0.2.30 timeout 20s }",
+                ])
+                .status()
+                .unwrap();
+            assert!(owned.success());
+            assert_eq!(backend.inspect().unwrap().revision, Some(request.revision));
+        }
         if i == 3 {
             let mut narrow = request.grants[0].clone();
             narrow.service = Service::Tcp(vec![Interval {
@@ -235,6 +250,50 @@ fn isolated_publication() {
             .inspect()
             .is_ok_and(|v| v.revision == Some(request.revision))
     );
+    assert_eq!(backend.clear().unwrap().outcome, Outcome::Empty);
+
+    // A journal receipt can race a renewal before or after staging.
+    // Neither may invalidate the previous verified, unextended bank.
+    use linux::writer::Error;
+    for number in 8..=12 {
+        request.anchor = clock::sample();
+        routes.sampled = request.anchor;
+        request.revision.generation = number;
+        let mut calls = 0;
+        let interrupted = match number {
+            9 => 2,
+            10 => 3,
+            12 => 4,
+            _ => 0,
+        };
+        let result = backend.publish(
+            &request,
+            &routes,
+            || {
+                calls += 1;
+                if calls == interrupted {
+                    Err(Error::Superseded)
+                } else {
+                    Ok(clock::sample())
+                }
+            },
+            &mut issue,
+        );
+        match number {
+            9 | 10 => {
+                assert_eq!(result.unwrap_err(), Error::Superseded);
+                assert_eq!(backend.inspect().unwrap().revision.unwrap().generation, 8);
+            }
+            12 => {
+                assert_eq!(result.unwrap_err(), Error::Generation);
+                assert!(
+                    backend.inspect().is_err(),
+                    "activation changed the active bank"
+                );
+            }
+            _ => assert_eq!(result.unwrap().revision, Some(request.revision)),
+        }
+    }
     assert_eq!(backend.clear().unwrap().outcome, Outcome::Empty);
 }
 

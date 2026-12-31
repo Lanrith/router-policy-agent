@@ -86,6 +86,8 @@ pub enum Error {
     ActivationTimeout,
     #[error("writer_authority")]
     Authority,
+    #[error("writer_superseded")]
+    Superseded,
     #[error("writer_generation")]
     Generation,
     #[error("writer_expired")]
