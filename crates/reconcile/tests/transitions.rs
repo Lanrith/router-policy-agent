@@ -1,0 +1,401 @@
+use evidence::{
+    binding::{Binding, Network, Port, Topology},
+    digest,
+    directory::{Device, Document, Membership, Records, Snapshot},
+    radius::Checkpoint,
+};
+use policy::{
+    decision::{Attachment, Baseline, Endpoint, Initiation, Location, Transport},
+    timing::{Clock, Observation, Timing},
+};
+use reconcile::{
+    config::{Config, Installation, Mode},
+    engine::{Collection, Engine, Error, Proposal},
+    flow::*,
+    state::Store,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::PermissionsExt,
+};
+
+const MAC: &str = "02:00:00:00:00:42";
+fn at(t: u64) -> Clock {
+    Clock {
+        utc_ms: 100_000 + t,
+        boot_ms: 1_000 + t,
+    }
+}
+fn link(network: &str) -> Attachment {
+    Attachment {
+        network: network.into(),
+        interface: format!("lan-{network}"),
+        parent: "lan".into(),
+        routing_domain: 1,
+        incarnation: 42,
+        vlan: if network == "home" { 10 } else { 20 },
+    }
+}
+fn site(capacity: usize) -> Installation {
+    Installation {
+        owner_revision: digest(b"owner"),
+        issuer: "directory".into(),
+        directory_authority: digest(b"source"),
+        nas_interval_ms: 60_000,
+        topology: Topology {
+            schema: 1,
+            generation: 4,
+            networks: ["devices", "home"]
+                .map(|name| Network {
+                    link: link(name),
+                    prefixes: vec![
+                        if name == "home" {
+                            "10.10.0.0/16"
+                        } else {
+                            "10.20.0.0/16"
+                        }
+                        .parse()
+                        .unwrap(),
+                    ],
+                })
+                .to_vec(),
+            ports: vec![Port {
+                nas_id: "switch".into(),
+                attachment: "port".into(),
+                networks: BTreeSet::from(["devices".into()]),
+            }],
+        },
+        capacity,
+        timing: Timing::default(),
+        migration: None,
+    }
+}
+fn engine(capacity: usize) -> Engine {
+    Engine::start(
+        Config {
+            schema: 1,
+            mode: Mode::Shadow,
+            installation: Some(site(capacity)),
+        },
+        at(0),
+        None,
+    )
+    .unwrap()
+}
+fn device() -> Endpoint {
+    Endpoint {
+        address: "10.20.0.42".parse().unwrap(),
+        location: Location::Network {
+            link: link("devices"),
+            prefix: "10.20.0.0/16".parse().unwrap(),
+            mac: MAC.into(),
+        },
+    }
+}
+fn evidence() -> Observation {
+    Observation {
+        observed_ms: 100_000,
+        valid_until_ms: Some(175_000),
+    }
+}
+fn sample(t: u64) -> Collection {
+    Collection {
+        schema: 1,
+        topology_generation: 4,
+        facts_sequence: t,
+        anchor: at(t),
+        issues: BTreeMap::new(),
+        checkpoint: Checkpoint {
+            epoch: "journal".into(),
+            cursor: t,
+            chain: digest(&t.to_be_bytes()),
+            retired: BTreeSet::new(),
+        },
+        bindings: vec![Binding {
+            device_key: "camera".into(),
+            mac: MAC.parse().unwrap(),
+            admission_id: "login".into(),
+            nas: "switch".into(),
+            nas_epoch: "boot".into(),
+            session: "s1".into(),
+            attachment: "port".into(),
+            generation: 1,
+            endpoint: device(),
+            observations: vec![evidence(); 4],
+        }],
+    }
+}
+fn rule(id: &str, peer: Value) -> Value {
+    json!({"id":id,"direction":"to_device","peer":peer,"protocol":"tcp","ports":[443],"reason":"fixture"})
+}
+fn group(name: &str, rules: Vec<Value>) -> Membership {
+    Membership {
+        id: name.into(),
+        members: BTreeSet::from(["device".into()]),
+        document: Document::Policy(json!({"schema_version":3,"rules":rules}).to_string()),
+    }
+}
+fn snapshot(t: u64, groups: Vec<Membership>) -> Snapshot {
+    Snapshot::complete(
+        "directory".into(),
+        at(t).utc_ms,
+        digest(b"source"),
+        Some(t),
+        Records {
+            devices: vec![Device {
+                id: "device".into(),
+                key: "camera".into(),
+                mac: MAC.parse().unwrap(),
+                active: true,
+            }],
+            groups,
+        },
+    )
+    .unwrap()
+}
+fn valid() -> Membership {
+    group("a", vec![rule("443", json!({"network":"home"}))])
+}
+fn prepared(engine: &mut Engine, t: u64, groups: Vec<Membership>) -> Proposal {
+    engine.directory(snapshot(t, groups), at(t)).unwrap();
+    engine.collect(sample(t), at(t)).unwrap();
+    engine.prepare(at(t)).unwrap()
+}
+
+#[test]
+fn t03_t05_group_invalidation_scope_and_stale_proposal() {
+    let mut engine = engine(12);
+    let mixed = group(
+        "b",
+        vec![
+            rule("bad", json!({"network":"missing"})),
+            rule("other", json!({"cidr":"::/0"})),
+        ],
+    );
+    let old = prepared(&mut engine, 1, vec![valid(), mixed]);
+    assert_eq!(old.desired.len(), 2);
+    assert_eq!(old.report.inactive_rules, 1);
+    let malformed = group(
+        "b",
+        vec![
+            rule("valid", json!({"internet":true})),
+            json!({"invalid":true}),
+        ],
+    );
+    let new = prepared(&mut engine, 2, vec![malformed, valid()]);
+    assert_eq!(engine.check(&old, at(2)), Err(Error::Superseded));
+    assert_eq!(new.report.invalid_groups, 1);
+    assert_eq!(new.desired.len(), 1);
+    assert_eq!(engine.check(&new, at(1952)), Err(Error::Expired));
+    let empty = prepared(&mut engine, 3, vec![]);
+    assert!(empty.desired.is_empty());
+    assert_eq!(
+        engine.directory(snapshot(1, vec![valid()]), at(4)),
+        Err(Error::Directory)
+    );
+}
+
+#[test]
+fn t05_t08_replacement_requires_retirement_and_clock_recovery_needs_fresh_inputs() {
+    let mut engine = engine(5);
+    let first = prepared(&mut engine, 1, vec![valid()]);
+    engine.finish(first, at(1), None).unwrap();
+    let mut batch = sample(2);
+    batch.bindings[0].admission_id = "new".into();
+    batch.bindings[0].generation = 2;
+    engine.collect(batch, at(2)).unwrap();
+    let next = engine.prepare(at(2)).unwrap();
+    assert_eq!(next.surviving().count(), 0);
+    assert_eq!(next.desired.len(), 1);
+    engine.finish(next, at(2), None).unwrap();
+    engine.collect(sample(3), at(3)).unwrap();
+    assert!(engine.prepare(at(3)).unwrap().desired.is_empty());
+    assert_eq!(engine.observe_clock(at(0)), Err(Error::Clock));
+    assert!(engine.current().is_empty());
+    assert!(matches!(engine.prepare(at(4)), Err(Error::Waiting)));
+}
+
+#[test]
+fn t11_overflow_keeps_exact_survivors_and_honors_simultaneous_removal() {
+    let mut engine = engine(2);
+    let old = group("old", vec![rule("old", json!({"internet":true}))]);
+    let first = prepared(&mut engine, 1, vec![old, valid()]);
+    engine.finish(first, at(1), None).unwrap();
+    let excess = group(
+        "add",
+        vec![
+            rule("new", json!({"internet":true})),
+            rule("new2", json!({"internet":true})),
+        ],
+    );
+    let next = prepared(&mut engine, 2, vec![valid(), excess]);
+    assert!(next.report.overflow);
+    assert_eq!(next.desired.len(), 1);
+    assert_eq!(next.desired[0].provenance.group_id, "a");
+}
+
+#[test]
+fn t08_persistence_excludes_positives_and_rejects_rollback_and_competing_writers() {
+    let root = std::env::temp_dir().join(format!("policy-checkpoint-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(Store::resume(&root).is_err());
+    Store::initialize(&root, 42).unwrap();
+    let old = fs::read(root.join("state")).unwrap();
+    let (mut store, mut state) = Store::resume(&root).unwrap();
+    assert!(Store::resume(&root).is_err());
+    state.journal = Some(sample(3).checkpoint);
+    state.generation += 1;
+    store.persist(&state).unwrap();
+    assert!(store.persist(&state).is_err());
+    drop(store);
+    let bytes = fs::read_to_string(root.join("state")).unwrap();
+    assert!(!bytes.contains(MAC) && !bytes.contains("permissions") && !bytes.contains("bindings"));
+    let (mut store, mut committed) = Store::resume(&root).unwrap();
+    assert_eq!(state, committed);
+    fs::write(root.join("staged"), b"blocked").unwrap();
+    committed.generation += 1;
+    assert!(store.persist(&committed).is_err());
+    drop(store);
+    fs::write(root.join("state"), old).unwrap();
+    assert!(Store::resume(&root).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn tcp(port: u16) -> Transport {
+    Transport::Tcp {
+        source: 50_000.try_into().unwrap(),
+        destination: port.try_into().unwrap(),
+    }
+}
+fn native() -> Path {
+    let peer = Endpoint {
+        address: "10.10.0.2".parse().unwrap(),
+        location: Location::Network {
+            link: link("home"),
+            prefix: "10.10.0.0/16".parse().unwrap(),
+            mac: "02:00:00:00:00:99".into(),
+        },
+    };
+    let tuple = Tuple {
+        source: peer.address,
+        destination: device().address,
+        transport: tcp(443),
+    };
+    Path {
+        initiation: Initiation {
+            source: peer,
+            destination: device(),
+            transport: tuple.transport,
+        },
+        first: Leg {
+            tuple,
+            ingress: "lan-home".into(),
+            egress: "lan-devices".into(),
+            connection: 12,
+            zone: 0,
+        },
+        translations: vec![],
+        route_generation: 4,
+        source_episode: 0,
+        destination_episode: 1,
+    }
+}
+fn proof(path: &Path) -> PathEvidence {
+    PathEvidence {
+        verified_mappings: path.translations.clone(),
+        independent: vec![Baseline::Unmatched; 1 + path.translations.len()],
+        observations: vec![evidence(); 1 + path.translations.len()],
+        route_generation: 4,
+        identity_verified: true,
+        packet_valid: true,
+        final_delivery_verified: true,
+    }
+}
+fn ledger() -> Ledger {
+    Ledger::new(Timing::default().validate(60_000).unwrap(), 64, 500).unwrap()
+}
+
+#[test]
+fn t06_t09_no_reverse_initiation_or_inherited_permission_after_retirement() {
+    let mut engine = engine(8);
+    let plan = prepared(&mut engine, 1, vec![valid()]);
+    let mut ledger = ledger();
+    let mut path = native();
+    let evidence = proof(&path);
+    let reply = Packet::Reply {
+        leg: 0,
+        tuple: path.first.tuple.reply().unwrap(),
+    };
+    let new = Packet::New { syn_only: true };
+    assert_eq!(
+        ledger.evaluate(&path, &evidence, &reply, &plan, at(2)),
+        Verdict::Fallback(Refusal::State)
+    );
+    assert!(matches!(
+        ledger.evaluate(&path, &evidence, &new, &plan, at(2)),
+        Verdict::Granted { .. }
+    ));
+    assert!(matches!(
+        ledger.evaluate(&path, &evidence, &reply, &plan, at(3)),
+        Verdict::Granted { .. }
+    ));
+    path.first.zone = 9;
+    assert_eq!(
+        ledger.evaluate(&path, &evidence, &reply, &plan, at(4)),
+        Verdict::Fallback(Refusal::State)
+    );
+    path.first.zone = 0;
+    let withdrawal = prepared(&mut engine, 5, vec![]);
+    ledger.reconcile(&withdrawal, at(5));
+    assert_eq!(ledger.count(), 0);
+    let restored = prepared(&mut engine, 6, vec![valid()]);
+    assert_eq!(
+        ledger.evaluate(&path, &evidence, &reply, &restored, at(7)),
+        Verdict::Fallback(Refusal::State)
+    );
+    path.destination_episode = 2;
+    assert!(matches!(
+        ledger.evaluate(&path, &evidence, &new, &restored, at(7)),
+        Verdict::Fallback(_)
+    ));
+}
+
+#[test]
+fn t07_hairpin_real_destination_and_every_static_veto() {
+    let mut engine = engine(8);
+    let plan = prepared(&mut engine, 1, vec![valid()]);
+    let mut path = native();
+    let after = path.first.clone();
+    path.first.tuple.destination = "192.0.2.7".parse().unwrap();
+    path.first.tuple.transport = tcp(8443);
+    path.translations.push(Mapping {
+        kind: Translation::Hairpin,
+        id: 7,
+        generation: 1,
+        before: path.first.clone(),
+        after,
+    });
+    let new = Packet::New { syn_only: true };
+    let mut ledger = ledger();
+    let mut evidence = proof(&path);
+    assert!(matches!(
+        ledger.evaluate(&path, &evidence, &new, &plan, at(2)),
+        Verdict::Granted { .. }
+    ));
+    for index in 0..2 {
+        evidence.independent[index] = Baseline::Reject;
+        assert_eq!(
+            ledger.evaluate(&path, &evidence, &new, &plan, at(3)),
+            Verdict::Independent(Baseline::Reject)
+        );
+        evidence.independent[index] = Baseline::Unmatched;
+    }
+    evidence.verified_mappings[0].id += 1;
+    assert_eq!(
+        ledger.evaluate(&path, &evidence, &new, &plan, at(4)),
+        Verdict::Fallback(Refusal::Path)
+    );
+}
