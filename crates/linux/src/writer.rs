@@ -101,6 +101,10 @@ pub enum Error {
     Disabled,
     #[error("writer_contract")]
     Contract,
+    #[error("writer_element_count")]
+    ElementCount,
+    #[error("writer_element_lifetime")]
+    ElementLifetime,
     #[error("writer_readback")]
     Verification,
     #[error("writer_netlink")]
@@ -166,7 +170,6 @@ impl Grant {
             && is_digest(&self.episode)
             && self.expires_ms.saturating_sub(now.utc_ms) <= site.timing.lifetime_ms
             && self.expires_boot_ms.saturating_sub(now.boot_ms) <= site.timing.lifetime_ms
-            && self.remaining(now) > site.timing.timer_error_ms
     }
 }
 
@@ -236,7 +239,9 @@ impl Publish {
             return Err(Error::Capacity);
         }
         let mut identities = BTreeMap::new();
+        let mut overtaken = false;
         for grant in &self.grants {
+            overtaken |= grant.remaining(now) <= 2 * profile.timing().timer_error_ms;
             if !grant.valid(site, now) {
                 return Err(Error::Authority);
             }
@@ -251,6 +256,12 @@ impl Publish {
             {
                 return Err(Error::Authority);
             }
+        }
+        // Transport and queueing can consume the remaining timer margin.
+        // No kernel operation has occurred. Leave the prior lease untouched
+        // and require a new proposal with the independent survivors.
+        if overtaken {
+            return Err(Error::Superseded);
         }
         Ok(())
     }

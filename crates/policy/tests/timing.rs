@@ -87,6 +87,14 @@ fn t05_reject_unsafe_profiles_and_validate_nondefaults() {
             ..d
         },
         Timing {
+            withdrawal_ms: 150,
+            ..d
+        },
+        Timing {
+            lifetime_ms: 68_250,
+            ..d
+        },
+        Timing {
             accounting_ms: 0,
             ..d
         },

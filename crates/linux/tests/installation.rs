@@ -275,15 +275,21 @@ fn isolated_publication() {
     // A journal receipt can race a renewal before or after staging.
     // Neither may invalidate the previous verified, unextended bank.
     use linux::writer::Error;
-    for number in 8..=12 {
+    for number in 8..=13 {
         request.anchor = clock::sample();
+        request.grants = vec![grant()];
+        if number == 11 {
+            // One short-lived grant will run into its staging margin
+            // on the last precommit check. Preserve generation 8.
+            request.grants[0].expires_boot_ms = request.anchor.boot_ms + 850;
+        }
         routes.sampled = request.anchor;
         request.revision.generation = number;
         let mut calls = 0;
         let interrupted = match number {
             9 => 2,
             10 => 3,
-            12 => 4,
+            13 => 4,
             _ => 0,
         };
         let result = backend.publish(
@@ -291,7 +297,12 @@ fn isolated_publication() {
             &routes,
             || {
                 calls += 1;
-                if calls == interrupted {
+                if calls == 3 && number == 11 {
+                    let mut late = request.anchor;
+                    late.boot_ms += 750;
+                    late.utc_ms += 750;
+                    Ok(late)
+                } else if calls == interrupted {
                     Err(Error::Superseded)
                 } else {
                     Ok(clock::sample())
@@ -301,11 +312,11 @@ fn isolated_publication() {
             || Ok(()),
         );
         match number {
-            9 | 10 => {
+            9..=11 => {
                 assert_eq!(result.unwrap_err(), Error::Superseded);
                 assert_eq!(backend.inspect().unwrap().revision.unwrap().generation, 8);
             }
-            12 => {
+            13 => {
                 assert_eq!(result.unwrap_err(), Error::ActivationSuperseded);
                 assert!(
                     backend.inspect().is_err(),
@@ -337,7 +348,8 @@ fn authority_rejects_overlapping_routes_and_untrusted_updates() {
 #[test]
 fn t02_fuzz_expansion_is_a_disjoint_union_on_range_boundaries() {
     use linux::nft::plane::Plane;
-    let (_, routes, mut update) = fixture();
+    let (site, routes, mut update) = fixture();
+    let profile = site.timing.validate(60_000).unwrap();
     let mut seed = 0x09cafe_u64;
     let mut next = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -362,7 +374,7 @@ fn t02_fuzz_expansion_is_a_disjoint_union_on_range_boundaries() {
         }
         let mut token = DYNAMIC;
         let now = clock::sample();
-        let projected = Plane::project(&update, &routes, now, None, || {
+        let projected = Plane::project(&update, &routes, now, profile, None, || {
             token += 1;
             Ok(token)
         })
@@ -370,10 +382,32 @@ fn t02_fuzz_expansion_is_a_disjoint_union_on_range_boundaries() {
         let expected = edges.iter().filter(|x| ports.contains(*x)).count();
         assert_eq!(projected.count(), expected);
         update.grants.reverse();
-        let again = Plane::project(&update, &routes, now, Some(&projected), || {
+        let again = Plane::project(&update, &routes, now, profile, Some(&projected), || {
             panic!("continuous region lost")
         })
         .unwrap();
         assert_eq!(again.count(), expected);
     }
+}
+
+#[test]
+fn t05_staging_delay_does_not_revoke_the_previous_generation() {
+    use linux::writer::Error;
+    let (site, _, mut request) = fixture();
+    let now = clock::sample();
+    let profile = site.timing.validate(60_000).unwrap();
+    for remaining in [101, 100, 99, 0] {
+        request.grants[0].expires_boot_ms = now.boot_ms + remaining;
+        let result = request.validate(&site, profile, None, now);
+        if remaining > 100 {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result, Err(Error::Superseded));
+        }
+    }
+    request.grants[0].peer = Peer::Network("unmapped".into());
+    assert_eq!(
+        request.validate(&site, profile, None, now),
+        Err(Error::Authority)
+    );
 }

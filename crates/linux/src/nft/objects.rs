@@ -334,7 +334,7 @@ impl Manifest {
             let key = (item.key.clone(), item.end.clone());
             if old.get(&key).is_some_and(|entry| entry.value == item.value) {
                 let entry = old.remove(&key).ok_or(Error::Verification)?;
-                if valid_duration(item.until, entry.until, start, finish, margin) {
+                if reusable_duration(item.until, entry.until, start, finish, margin) {
                     continue;
                 }
                 // Pace optional lease extensions for wide interval maps.
@@ -346,7 +346,7 @@ impl Manifest {
                 if role.interval()
                     && additions.len() >= 256
                     && lower > reserve_until
-                    && upper < item.until
+                    && upper.saturating_add(margin) <= item.until
                 {
                     item.until = item.until.min(upper.saturating_add(margin));
                     continue;
@@ -369,17 +369,17 @@ impl Manifest {
             let finish = clock::boot_ms();
             let mut expected = self.0.get(&role).cloned().unwrap_or_default();
             if expected.len() != found.len() {
-                return Err(Error::Verification);
+                return Err(Error::ElementCount);
             }
             expected.sort_unstable();
             found.sort_unstable();
             for (entry, actual) in expected.iter().zip(found) {
-                if entry.key != actual.key
-                    || entry.end != actual.end
-                    || entry.value != actual.value
-                    || !valid_duration(entry.until, actual.until, start, finish, margin)
+                if entry.key != actual.key || entry.end != actual.end || entry.value != actual.value
                 {
                     return Err(Error::Verification);
+                }
+                if !valid_duration(entry.until, actual.until, start, finish, margin) {
+                    return Err(Error::ElementLifetime);
                 }
             }
         }
@@ -391,6 +391,19 @@ pub fn valid_duration(until: u64, remaining: u64, start: u64, finish: u64, margi
     remaining != 0
         && remaining.saturating_add(finish) <= until
         && remaining.saturating_add(start).saturating_add(margin * 3) >= until
+}
+
+// A second, independent dump can straddle a different timer tick. Do
+// not reuse a timeout already touching either edge of the verified range.
+// Neither the hard cutoff nor the final readback tolerance is relaxed.
+fn reusable_duration(until: u64, remaining: u64, start: u64, finish: u64, margin: u64) -> bool {
+    let slack = margin.div_ceil(2);
+    remaining != 0
+        && remaining.saturating_add(finish).saturating_add(slack) <= until
+        && remaining
+            .saturating_add(start)
+            .saturating_add(3 * margin - slack)
+            >= until
 }
 
 pub struct Transaction(wire::Batch);
@@ -435,5 +448,25 @@ impl Transaction {
     pub fn commit(self) -> Result<u32> {
         self.0.commit()?;
         super::generation()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reusable_duration, valid_duration};
+
+    #[test]
+    fn differential_reuse_requires_room_for_an_independent_readback() {
+        for remaining in 0..=1_100 {
+            let verified = valid_duration(2_000, remaining, 1_000, 1_010, 50);
+            assert_eq!(verified, (850..=990).contains(&remaining));
+            let reusable = reusable_duration(2_000, remaining, 1_000, 1_010, 50);
+            assert_eq!(reusable, (875..=965).contains(&remaining));
+            if reusable {
+                for later in [remaining - 25, remaining + 25] {
+                    assert!(valid_duration(2_000, later, 1_000, 1_010, 50));
+                }
+            }
+        }
     }
 }

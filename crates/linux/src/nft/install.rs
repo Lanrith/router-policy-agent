@@ -307,7 +307,14 @@ impl Backend {
             active.inspect_at(generation, margin)?;
         }
         let prior = prior.filter(|active| active.until > now.boot_ms + 2 * margin);
-        let plane = Plane::project(request, routes, now, prior.map(|a| &a.plane), issue)?;
+        let plane = Plane::project(
+            request,
+            routes,
+            now,
+            self.profile,
+            prior.map(|a| &a.plane),
+            issue,
+        )?;
         let manifest = plane.manifest()?;
         let bank = self.current.as_ref().map_or(Bank::A, |a| a.bank.other());
         let until = self
@@ -337,15 +344,26 @@ impl Backend {
         next.stage(
             margin,
             until.saturating_add(self.profile.timing().withdrawal_ms * 2),
-        )?;
+        )
+        .map_err(|error| match error {
+            // An element ran out of time in the unreachable bank.
+            Error::ElementTimeout => Error::Superseded,
+            other => other,
+        })?;
         let activation = enter()?;
         let fresh = check()?;
         fresh.check(now, self.profile).map_err(|_| Error::Clock)?;
+        if request
+            .grants
+            .iter()
+            .any(|g| g.remaining(fresh) <= 2 * margin)
+        {
+            return Err(Error::Superseded);
+        }
         if fresh.boot_ms + margin >= until
             || next.plane.continuity.is_some_and(|end| {
                 end.min(prior.map_or(0, |a| a.until)) <= fresh.boot_ms + 2 * margin
             })
-            || request.grants.iter().any(|g| g.remaining(fresh) <= margin)
         {
             return Err(Error::ActivationTimeout);
         }

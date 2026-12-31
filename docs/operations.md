@@ -85,7 +85,11 @@ Credentials in the guest tests are generated for disposable fixtures only.
    evidence lifetime and 2 second withdrawal budget. These are upper
    bounds. The earliest applicable expiry, session limit, address lifetime,
    path validity and clock margin restrict every contribution. A stopped
-   process cannot renew the pre-armed kernel guard.
+   process cannot renew the pre-armed kernel guard. Include all three
+   timer margins in the refresh budget. The default 50 ms margin reserves
+   50 ms at lease calculation and another 100 ms when staging elements.
+   A contributor with no time left to stage cannot prevent independent
+   grants from renewing.
 
 A complete schema 3 group uses one UTF-8 policy value. Duplicate JSON keys,
 invalid rules and ambiguous fields invalidate the group. Use network, host,

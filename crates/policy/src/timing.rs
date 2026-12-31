@@ -74,7 +74,9 @@ impl Timing {
             || t.read_ms > t.directory_ms
             || nas_interval_ms > t.accounting_ms
             || t.withdrawal_ms >= t.lifetime_ms
-            || t.timer_error_ms >= t.withdrawal_ms
+            // The guard and the two conservative element timer margins
+            // must leave a nonempty renewal interval.
+            || 3 * t.timer_error_ms >= t.withdrawal_ms
         {
             return Err(Error::Timing);
         }
@@ -82,7 +84,7 @@ impl Timing {
             + t.installation_ms
             + t.clock_error_ms
             + t.renewal_margin_ms
-            + t.timer_error_ms;
+            + 3 * t.timer_error_ms;
         if (t.directory_ms + t.read_ms).max(t.accounting_ms) + costs >= t.lifetime_ms {
             return Err(Error::Timing);
         }
@@ -178,6 +180,12 @@ impl Profile {
             utc_ms: anchor.utc_ms.saturating_add(budget),
             boot_ms: anchor.boot_ms.saturating_add(budget),
         }
+    }
+
+    /// The Linux writer shortens staged element lifetimes by two timer
+    /// margins. A shorter interval cannot encode a positive timeout.
+    pub fn stageable(self, deadline: Deadline, now: Clock) -> bool {
+        deadline.remaining(now) > 2 * self.0.timer_error_ms
     }
 
     pub fn lease(

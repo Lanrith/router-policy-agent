@@ -115,6 +115,10 @@ fn groups<'a>(
                 report.expired_rules += 1;
                 continue;
             };
+            if !profile.stageable(deadline, now) {
+                report.expired_rules += 1;
+                continue;
+            }
             rules.push(ValidatedRule {
                 rule: Arc::clone(rule),
                 deadline,
@@ -154,6 +158,10 @@ fn candidates<'a>(
             report.stale_bindings += 1;
             continue;
         };
+        if !profile.stageable(lease, now) {
+            report.stale_bindings += 1;
+            continue;
+        }
         result.entry(&device.id).or_default().push(Candidate {
             binding,
             device,

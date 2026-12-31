@@ -557,3 +557,42 @@ fn t08_rearm_cannot_inherit_a_previously_started_read_or_one_stale_proof() {
         assert_eq!(owner.prepare(at(7)).unwrap().surviving().count(), 1);
     }
 }
+
+#[test]
+fn t05_one_unstageable_cutoff_cannot_cancel_an_independent_grant() {
+    let mut state = engine(12);
+    let mut short = rule("short", json!({"network":"home"}));
+    short["expires_at"] = json!("1970-01-01T00:01:41Z");
+    let other = group("b", vec![short]);
+    let plan = prepared(&mut state, 749, vec![valid(), other]);
+    assert_eq!(plan.desired.len(), 2);
+    state.finish(plan, at(749), None).unwrap();
+
+    // The earlier rule now has 100 ms after clock and timer uncertainty.
+    // It cannot fit the two 50 ms staging margins. Its sibling still can.
+    for tick in [750, 751, 850, 1_000] {
+        let plan = state.prepare(at(tick)).unwrap();
+        assert_eq!(plan.report.expired_rules, 1);
+        assert_eq!(plan.desired.len(), 1);
+        assert_eq!(plan.desired[0].provenance.group_id, "a");
+        state.finish(plan, at(tick), None).unwrap();
+    }
+}
+
+#[test]
+fn t05_short_address_lease_preserves_a_different_address() {
+    let mut state = engine(12);
+    state.directory(snapshot(1, vec![valid()]), at(1)).unwrap();
+    let mut batch = sample(1);
+    let mut second = batch.bindings[0].clone();
+    second.endpoint.address = "10.20.0.44".parse().unwrap();
+    second.observations[2].valid_until_ms = Some(at(1_000).utc_ms);
+    batch.bindings.push(second);
+    state.collect(batch, at(1)).unwrap();
+    assert_eq!(state.prepare(at(749)).unwrap().desired.len(), 2);
+
+    let plan = state.prepare(at(750)).unwrap();
+    assert_eq!(plan.report.stale_bindings, 1);
+    assert_eq!(plan.desired.len(), 1);
+    assert_eq!(plan.desired[0].device, device());
+}

@@ -243,10 +243,17 @@ fn t11_example_limits_and_one_over() {
     let serial_us = start_writer.elapsed().as_micros();
     let mut token = DYNAMIC;
     let start_plane = Instant::now();
-    let plane = Plane::project(&request, &routes(&site, now), now, None, || {
-        token += 1;
-        Ok(token)
-    })
+    let plane = Plane::project(
+        &request,
+        &routes(&site, now),
+        now,
+        site.timing.validate(60_000).unwrap(),
+        None,
+        || {
+            token += 1;
+            Ok(token)
+        },
+    )
     .unwrap();
     let _manifest = plane.manifest().unwrap();
     let project_us = start_plane.elapsed().as_micros();

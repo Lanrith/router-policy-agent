@@ -202,6 +202,16 @@ impl Owner {
         Ok(())
     }
 
+    fn superseded(&mut self) {
+        // No activation took place. The previous lease still has its
+        // original cutoff. Reconcile the next collector frame without
+        // reporting the pending generation as installed.
+        self.health.inspection = None;
+        self.health.inspected = None;
+        self.health.inspected_ms = None;
+        self.health.record("superseded", false);
+    }
+
     async fn publish(&mut self, plan: Proposal) -> Result<()> {
         let revision = plan.revision;
         self.health.report = plan.report.clone();
@@ -213,19 +223,19 @@ impl Owner {
             let anchor = batch.anchor;
             let request = Publish::new(&self.owner_revision, batch, &plan)?;
             let now = self.now()?;
-            self.engine.check(&plan, now)?;
+            match self.engine.check(&plan, now) {
+                Err(reconcile::engine::Error::Expired) => {
+                    self.superseded();
+                    return Ok(());
+                }
+                result => result?,
+            }
             self.health.submitted = Some(revision);
             let response = self.submit(Request::Publish(request)).await?;
             self.health.acknowledged = response.revision;
             let now = self.now()?;
             if response.outcome == Outcome::Superseded {
-                // No activation took place. The previous lease still has
-                // its original cutoff. Reconcile the next collector frame
-                // without reporting the pending generation as installed.
-                self.health.inspection = None;
-                self.health.inspected = None;
-                self.health.inspected_ms = None;
-                self.health.record("superseded", false);
+                self.superseded();
                 return Ok(());
             }
             if response.outcome != Outcome::Verified

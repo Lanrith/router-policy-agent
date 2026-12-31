@@ -389,6 +389,7 @@ struct Partition<'a, F> {
     remaining: &'a mut usize,
     continuity: &'a mut Option<u64>,
     now: u64,
+    margin: u64,
     cells: Vec<Cell>,
 }
 
@@ -417,8 +418,14 @@ impl<F: FnMut() -> Result<u32>> Partition<'_, F> {
             }
             let mut prior = None;
             if let Some(cell) = previous {
-                let end = basis.continuous_until(&cell.basis);
-                if end > self.now {
+                // An earlier readback proved at least the nominal lifetime
+                // less three timer margins. Never carry a token across the
+                // uncertainty at that boundary. Paced map renewals always
+                // outlast both old guard elements, removed at activation.
+                let end = basis
+                    .continuous_until(&cell.basis)
+                    .saturating_sub(3 * self.margin);
+                if end > self.now.saturating_add(2 * self.margin) {
                     *self.continuity = Some(self.continuity.unwrap_or(u64::MAX).min(end));
                     prior = Some(cell);
                 }
@@ -582,6 +589,7 @@ impl Plane {
         update: &Publish,
         routes: &Routes,
         now: Clock,
+        profile: Profile,
         previous: Option<&Self>,
         mut issue: impl FnMut() -> Result<u32>,
     ) -> Result<Self> {
@@ -702,6 +710,7 @@ impl Plane {
             let mut partition = Partition {
                 issue: &mut issue,
                 now: now.boot_ms,
+                margin: profile.timing().timer_error_ms,
                 remaining: &mut work,
                 continuity: &mut result.continuity,
                 cells: Vec::new(),
