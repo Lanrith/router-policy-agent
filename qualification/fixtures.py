@@ -109,6 +109,7 @@ if __name__ == "__main__":
 
     (args.output / "extension.nft").write_text(extension(["lan0", "lan1"]))
 
+    (args.output / "access.nft").write_text(extension(["lan.1", "lan.22"]))
     (args.output / "nat.nft").write_text(extension(["lan0", "lan1", "lan2"]))
 
     relays = [

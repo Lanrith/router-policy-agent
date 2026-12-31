@@ -21,6 +21,7 @@ SUITES = (
     "selfcheck",
     "owner",
     "radius",
+    "access",
     "kernel",
     "differential",
     "retirement",
@@ -54,6 +55,8 @@ TOOLS = set(
         "systemd-id128",
         "systemd-escape",
         "chronyc",
+        "chronyd",
+        "unbound",
         "kea-dhcp4",
         "kea-lfc",
         "modprobe",
@@ -308,8 +311,12 @@ def execute(args):
     inputs = prepare(args)
     inputs["files"] = overlay(args)
     inputs["suite"] = args.suite
+    # The combined NAS suite runs two FreeRADIUS servers, Kea, DNS,
+    # chronyd, four observers and both clients on a single emulated CPU.
+    # Keep the external NAS budget and the agent's W and L unchanged.
+    shift = 1 if args.suite == "access" else 2
     inputs["clock"] = (
-        "TCG instruction counting, 4 ns per instruction. Functional tests only."
+        f"TCG instruction counting, {1 << shift} ns per instruction. Functional tests only."
     )
     inputs["initrd_sha256"] = digest(work / "initrd")
     inputs["commit"] = subprocess.check_output(
@@ -342,7 +349,7 @@ def execute(args):
                 "-m",
                 "2048",
                 "-icount",
-                "shift=2,sleep=off",
+                f"shift={shift},sleep=off",
                 "-nodefaults",
                 "-nic",
                 "none",

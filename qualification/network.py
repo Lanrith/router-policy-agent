@@ -203,6 +203,10 @@ class Peer:
                 ).returncode
                 == 0
             )
+        elif name in ("dhcp", "services"):
+            import ordinary
+
+            result = getattr(ordinary, name)(*args)
         elif name == "transport":
             from transports import exercise
 

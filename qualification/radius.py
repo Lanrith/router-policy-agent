@@ -217,7 +217,8 @@ def daemon(root):
                         "password" not in entry.lower()
                         and "secret" not in entry.lower()
                     ):
-                        print(root.name, entry[:240], flush=True)
+                        safe = re.sub(r"(?i)[a-f0-9]{32,}", "[redacted]", entry)
+                        print(root.name, safe[:240], flush=True)
             raise
         finally:
             process.terminate()
@@ -257,6 +258,12 @@ def send(policy, packet, kind="auth", wifi=False):
             "missing or duplicate NAS response",
             result.returncode,
             len(response),
+            len(result.stdout),
+            [
+                part.split(" ", 1)[0][:12]
+                for part in result.stdout.splitlines()
+                if not part.startswith((" ", "\t"))
+            ][:16],
             [
                 line[:96]
                 for line in result.stdout.splitlines()
