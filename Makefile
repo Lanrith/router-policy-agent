@@ -51,6 +51,7 @@ integration: kernel
 capacity:
 	$(CARGO) test --locked --release -p linux --test capacity t11_example -- --ignored --nocapture
 	python3 qualification/netlink.py --lanrith "$(LANRITH)" --capacity
+	python3 qualification/netlink.py --lanrith "$(LANRITH)" --capacity --contention
 
 ## providers: Run local OpenLDAP and Samba AD transport and schema checks
 providers: build

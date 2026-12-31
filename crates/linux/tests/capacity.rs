@@ -342,7 +342,7 @@ fn t11_isolated_capacity() {
     let when = clock::sample();
     let latest = observation(&site, &fresh, when);
     let mut update = Some(snapshot(fresh, 2, when).unwrap());
-    for i in 0..12 {
+    for i in 0..14 {
         let start = Instant::now();
         batch.anchor = clock::sample();
         if i == 4 {
@@ -356,6 +356,17 @@ fn t11_isolated_capacity() {
         if i == 3 {
             batch.bindings.pop();
         }
+        let scenario = match i {
+            12 => {
+                batch.bindings.truncate(1);
+                "slow_small"
+            }
+            13 => {
+                batch.bindings.clear();
+                "withdraw"
+            }
+            _ => "maximum",
+        };
         let route = routes(&site, batch.anchor);
         engine.collect(batch.clone(), batch.anchor).unwrap();
         let plan = engine.prepare(clock::sample()).unwrap();
@@ -364,10 +375,19 @@ fn t11_isolated_capacity() {
         let wire = serde_json::to_vec(&request).unwrap();
         let request: Publish = strict::decode(&wire, 32 * 1024 * 1024).unwrap();
         let publish = Instant::now();
+        let mut checks = 0;
         let response = writer.publish(
             &request,
             &route,
-            || Ok(clock::sample()),
+            || {
+                checks += 1;
+                if i == 12 && checks == 2 {
+                    // Consume time after arming but before staging the
+                    // single survivor. The writer must keep the old anchor.
+                    std::thread::sleep(std::time::Duration::from_millis(125));
+                }
+                Ok(clock::sample())
+            },
             || {
                 token += 1;
                 Ok(token)
@@ -377,12 +397,19 @@ fn t11_isolated_capacity() {
         let elapsed = start.elapsed();
         println!(
             "{}",
-            json!({"scope":"namespace_only","iteration":i,"bindings":batch.bindings.len(),"kernel_us":publish.elapsed().as_micros(),
+            json!({"scope":"namespace_only","scenario":scenario,"iteration":i,"bindings":batch.bindings.len(),"kernel_us":publish.elapsed().as_micros(),
             "total_us":elapsed.as_micros(),"failure":response.as_ref().err().map(ToString::to_string)})
         );
         let response = response.unwrap();
         assert_eq!(response.outcome, Outcome::Verified);
         assert_eq!(response.entries, batch.bindings.len());
+        if i == 12 {
+            assert_eq!(response.entries, 1);
+            assert!(response.remaining_ms + 125 < site.timing.withdrawal_ms);
+        }
+        if i == 13 {
+            assert_eq!(response.entries, 0);
+        }
         assert!(elapsed.as_millis() < u128::from(site.timing.withdrawal_ms));
         engine.finish(plan, clock::sample(), None).unwrap();
     }

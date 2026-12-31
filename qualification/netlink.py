@@ -4,7 +4,10 @@ import argparse
 import json
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
+
+from contention import contended
 
 PROBE = """set -eu
 mount -t sysfs sysfs /sys
@@ -25,7 +28,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lanrith", type=Path)
     parser.add_argument("--capacity", action="store_true")
+    parser.add_argument("--contention", action="store_true")
     args = parser.parse_args()
+    if args.contention and not args.capacity:
+        parser.error("contention requires the isolated capacity suite")
     if args.capacity and not args.lanrith:
         parser.error("capacity needs the paired Lanrith compiler")
     rule = "add set inet lanrith r3_a_gate { type mark; flags timeout; size 1; }\n"
@@ -61,28 +67,29 @@ def main():
         for obj in map(json.loads, result.stdout.splitlines())
         if obj.get("executable")
     ]
-    run = subprocess.run(
-        [
-            "unshare",
-            "--user",
-            "--map-root-user",
-            "--net",
-            "--mount",
-            "--pid",
-            "--fork",
-            "--mount-proc",
-            "/bin/sh",
-            "-c",
-            PROBE,
-            "test",
-            binary,
-            test,
-        ],
-        input=rule,
-        text=True,
-        stdout=subprocess.PIPE,
-        check=False,
-    )
+    with contended() if args.contention else nullcontext():
+        run = subprocess.run(
+            [
+                "unshare",
+                "--user",
+                "--map-root-user",
+                "--net",
+                "--mount",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "/bin/sh",
+                "-c",
+                PROBE,
+                "test",
+                binary,
+                test,
+            ],
+            input=rule,
+            text=True,
+            stdout=subprocess.PIPE,
+            check=False,
+        )
     print(run.stdout, end="")
     if run.returncode or "1 passed;" not in run.stdout:
         raise RuntimeError("Kernel test did not run")

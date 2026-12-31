@@ -78,21 +78,29 @@ fn integer(data: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_ne_bytes(bytes(data, offset)?))
 }
 
+// Small element attributes are inspected several times on readback.
+// Scan slices directly, including the suffix after a match so duplicate
+// attributes and malformed padding cannot be hidden by an early return.
+fn field<'a>(input: &mut &'a [u8]) -> Result<(u16, &'a [u8])> {
+    let end = word(input, 0)? as usize;
+    let kind = word(input, 2)? & 0x3fff;
+    let data = input.get(4..end).ok_or(Error::Kernel)?;
+    *input = input.get(end.next_multiple_of(4)..).ok_or(Error::Kernel)?;
+    Ok((kind, data))
+}
+
 pub(super) fn fields(mut input: &[u8]) -> Result<Vec<(u16, &[u8])>> {
     let mut result = Vec::new();
     while !input.is_empty() {
-        let end = word(input, 0)? as usize;
-        let kind = word(input, 2)? & 0x3fff;
-        let data = input.get(4..end).ok_or(Error::Kernel)?;
-        result.push((kind, data));
-        input = input.get(end.next_multiple_of(4)..).ok_or(Error::Kernel)?;
+        result.push(field(&mut input)?);
     }
     Ok(result)
 }
 
-pub(super) fn optional(input: &[u8], key: u16) -> Result<Option<&[u8]>> {
+pub(super) fn optional(mut input: &[u8], key: u16) -> Result<Option<&[u8]>> {
     let mut found = None;
-    for (kind, part) in fields(input)? {
+    while !input.is_empty() {
+        let (kind, part) = field(&mut input)?;
         if kind == key && found.replace(part).is_some() {
             return Err(Error::Kernel);
         }

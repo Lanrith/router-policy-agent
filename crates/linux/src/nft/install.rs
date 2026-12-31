@@ -14,6 +14,7 @@ use crate::{
 use policy::timing::{Clock, Profile};
 use reconcile::{config::Installation, engine::Revision};
 
+const ELEMENTS_PER_BATCH: usize = 192;
 const WINDOWS: [Role; 2] = [Role::Window(Table::Inet), Role::Window(Table::Egress)];
 const GATES: [Role; 2] = [Role::Gate(Table::Inet), Role::Gate(Table::Egress)];
 
@@ -190,8 +191,24 @@ impl Active {
             let (remove, add) = self
                 .manifest
                 .changes(self.bank, role, margin, reserve_until)?;
-            for (insert, items) in [(false, remove), (true, add)] {
-                for batch in items.chunks(192) {
+            let desired = self.manifest.0.get(&role).map_or(&[][..], Vec::as_slice);
+            // Repeated small interval deletions rebuild the kernel's lookup
+            // structure for each batch. For a large contraction, replace
+            // just this unreachable set and restore every survivor. Keep the
+            // active bank and the independent flow ledger untouched.
+            let rebuild = remove.len() > ELEMENTS_PER_BATCH && remove.len() > desired.len();
+            if rebuild {
+                if clock::boot_ms() + margin >= self.until {
+                    return Err(Error::Staging);
+                }
+                let mut tx = Transaction::new(self.generation)?;
+                tx.clear(self.bank, role)?;
+                self.generation = advance(self.generation, tx)?;
+            }
+            let deletions = if rebuild { &[][..] } else { remove.as_slice() };
+            let additions = if rebuild { desired } else { add.as_slice() };
+            for (insert, items) in [(false, deletions), (true, additions)] {
+                for batch in items.chunks(ELEMENTS_PER_BATCH) {
                     if clock::boot_ms() + margin >= self.until {
                         return Err(Error::Staging);
                     }

@@ -316,7 +316,7 @@ mod tests {
             basis: Basis([Some(identity(client, 137)), Some(identity(server, 580))]),
         };
         let mut manifest = Manifest::default();
-        cell.emit(path, &mut manifest).unwrap();
+        cell.emit(path, &mut manifest, &Default::default()).unwrap();
         let client_send = Role::Relay(Family::V6);
         let server_send = Role::Relay(Family::V4);
         assert_eq!(manifest.0[&client_send][0].until, 580);
@@ -327,7 +327,7 @@ mod tests {
         );
         cell.basis.0[0] = None;
         let mut survivor = Manifest::default();
-        cell.emit(path, &mut survivor).unwrap();
+        cell.emit(path, &mut survivor, &Default::default()).unwrap();
         assert!(!survivor.0.contains_key(&server_send));
         assert_eq!(survivor.0[&client_send][0].until, 580);
     }

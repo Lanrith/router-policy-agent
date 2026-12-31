@@ -4,7 +4,7 @@
 use super::{
     Error, Result, generation,
     install::marker,
-    objects::{Bank, Element, Family, Role, Table},
+    objects::{Bank, Element, Family, Role, Side, Table},
     plane::{DELIVERY, DYNAMIC},
     seal::Seal,
     wire::{self, Attributes, Read},
@@ -140,6 +140,81 @@ fn covered(
     Ok(false)
 }
 
+// Reconstruct the same disjoint region as an ordinary interval check.
+// Prefixes carry no grant on their own. An incomplete or ambiguous join
+// gives unknown coverage, never a positive result or an orphan estimate.
+pub(super) fn expand(
+    family: Family,
+    side: Side,
+    item: Element,
+    prefixes: &BTreeMap<u32, Element>,
+) -> Result<Element> {
+    let n = family.size();
+    if item.key.len() != Role::Match(family, side).key_len() {
+        return Err(Error::Contract);
+    }
+    let native = |offset: usize| -> Result<u32> {
+        Ok(u32::from_ne_bytes(
+            item.key[offset..offset + 4]
+                .try_into()
+                .map_err(|_| Error::Contract)?,
+        ))
+    };
+    let head = [native(0)?, native(4)?, native(8)?];
+    let device = &item.key[12..12 + n];
+    let code = native(12 + n)?;
+    let prefix = prefixes.get(&code).ok_or(Error::Verification)?;
+    let peer = if side == Side::From { head[2] } else { head[1] };
+    let restore = |bound: &[u8]| {
+        if bound.len() != 4 + n || bound[..4] != peer.to_be_bytes() {
+            return Err(Error::Verification);
+        }
+        let mut key: Vec<_> = head.into_iter().flat_map(u32::to_be_bytes).collect();
+        let endpoints = match side {
+            Side::From => [device, &bound[4..]],
+            Side::To => [&bound[4..], device],
+        };
+        for address in endpoints {
+            key.extend_from_slice(address);
+        }
+        key.extend_from_slice(&item.key[16 + n..]);
+        Ok(key)
+    };
+    Ok(Element {
+        key: restore(&prefix.key)?,
+        end: Some(restore(prefix.end.as_deref().ok_or(Error::Verification)?)?),
+        until: item.until.min(prefix.until),
+        value: item.value,
+    })
+}
+
+fn active_regions(family: Family, bank: Bank) -> Result<Vec<Element>> {
+    let mut items = Role::Check(family).dump(bank)?;
+    let mut prefixes = BTreeMap::new();
+    for entry in Role::Prefix(family).dump(bank)? {
+        let code = u32::from_ne_bytes(
+            entry
+                .value
+                .as_deref()
+                .ok_or(Error::Contract)?
+                .try_into()
+                .map_err(|_| Error::Contract)?,
+        );
+        if !(1..=0x0fff_ffff).contains(&code) || prefixes.insert(code, entry).is_some() {
+            return Err(Error::Verification);
+        }
+    }
+    for side in [Side::From, Side::To] {
+        for entry in Role::Match(family, side).dump(bank)? {
+            if items.len() >= Role::Check(family).capacity() {
+                return Err(Error::Capacity);
+            }
+            items.push(expand(family, side, entry, &prefixes)?);
+        }
+    }
+    Ok(items)
+}
+
 fn count(
     family: Family,
     active: Option<Bank>,
@@ -149,7 +224,7 @@ fn count(
 ) -> Result<()> {
     let mut regions: BTreeMap<u32, Vec<Element>> = BTreeMap::new();
     if let Some(active) = active {
-        for item in Role::Check(family).dump(active)? {
+        for item in active_regions(family, active)? {
             let mark = u32::from_be_bytes(item.key[..4].try_into().map_err(|_| Error::Contract)?);
             *minimum = (*minimum).min(item.until);
             regions.entry(mark).or_default().push(item);

@@ -61,10 +61,27 @@ impl Family {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Side {
+    From,
+    To,
+}
+impl Side {
+    fn name(self) -> &'static str {
+        match self {
+            Self::From => "from",
+            Self::To => "to",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Role {
     Gate(Table),
     Window(Table),
     Revision,
+    Prefix(Family),
+    Open(Family, Side),
+    Match(Family, Side),
     Start(Family),
     Check(Family),
     Target(Family),
@@ -74,7 +91,7 @@ pub enum Role {
     Live,
 }
 
-pub const ROLES: [Role; 18] = [
+pub const ROLES: [Role; 28] = [
     Role::Gate(Table::Inet),
     Role::Gate(Table::Egress),
     Role::Window(Table::Inet),
@@ -82,6 +99,16 @@ pub const ROLES: [Role; 18] = [
     Role::Revision,
     Role::Relay(Family::V4),
     Role::Relay(Family::V6),
+    Role::Prefix(Family::V4),
+    Role::Prefix(Family::V6),
+    Role::Open(Family::V4, Side::From),
+    Role::Open(Family::V4, Side::To),
+    Role::Open(Family::V6, Side::From),
+    Role::Open(Family::V6, Side::To),
+    Role::Match(Family::V4, Side::From),
+    Role::Match(Family::V4, Side::To),
+    Role::Match(Family::V6, Side::From),
+    Role::Match(Family::V6, Side::To),
     Role::Start(Family::V4),
     Role::Start(Family::V6),
     Role::Check(Family::V4),
@@ -108,6 +135,9 @@ impl Role {
             Self::Gate(_) | Self::Window(_) | Self::Live => 4,
             Self::Revision => 24,
             Self::Relay(_) => 8,
+            Self::Prefix(f) => 4 + f.size(),
+            Self::Open(f, _) => 20 + f.size(),
+            Self::Match(f, _) => 24 + f.size(),
             Self::Start(f) => 16 + 2 * f.size(),
             Self::Check(f) => 20 + 2 * f.size(),
             Self::Source(f) | Self::Delivery(f) => 16 + f.size(),
@@ -127,6 +157,9 @@ impl Role {
             Self::Revision => "version".into(),
             Self::Relay(f) => format!("relay{}", f.digit()),
             Self::Live => "live".into(),
+            Self::Prefix(f) => format!("subnet{}", f.digit()),
+            Self::Open(f, side) => format!("open_{}{}", side.name(), f.digit()),
+            Self::Match(f, side) => format!("match_{}{}", side.name(), f.digit()),
             Self::Start(f) => format!("start{}", f.digit()),
             Self::Check(f) => format!("check{}", f.digit()),
             Self::Target(f) => format!("to{}", f.digit()),
@@ -136,12 +169,18 @@ impl Role {
         format!("r3_{}_{name}", bank.short())
     }
     fn interval(self) -> bool {
-        matches!(self, Self::Start(_) | Self::Check(_))
+        matches!(self, Self::Start(_) | Self::Check(_) | Self::Prefix(_))
+    }
+    fn is_map(self) -> bool {
+        self.interval() || matches!(self, Self::Open(..) | Self::Match(..))
     }
     fn flags(self) -> u32 {
-        match self {
-            Self::Start(_) | Self::Check(_) => 0x9c,
-            _ => 0x10,
+        if self.interval() {
+            0x9c
+        } else if self.is_map() {
+            0x18
+        } else {
+            0x10
         }
     }
     fn selector(self, bank: Bank) -> Result<Attributes> {
@@ -220,7 +259,7 @@ pub fn check_objects() -> Result<()> {
         if wire::be32(data, 3)? != role.flags()
             || wire::be32(data, 5)? as usize != role.key_len()
             || wire::be32(wire::get(data, 9)?, 1)? as usize != role.capacity()
-            || (role.interval() && wire::be32(data, 7)? != 4)
+            || (role.is_map() && wire::be32(data, 7)? != 4)
             || !seen.insert(name)
         {
             return Err(Error::Contract);
@@ -258,7 +297,7 @@ impl Element {
                 .end
                 .as_ref()
                 .is_some_and(|end| end.len() != self.key.len() || end < &self.key)
-            || self.value.as_ref().map(Vec::len) != role.interval().then_some(4)
+            || self.value.as_ref().map(Vec::len) != role.is_map().then_some(4)
             || self.until == 0
         {
             return Err(Error::Authority);
@@ -321,30 +360,26 @@ impl Manifest {
         let live = role.dump(bank)?;
         let finish = clock::boot_ms();
         let mut old = BTreeMap::new();
-        for item in live {
-            if old
-                .insert((item.key.clone(), item.end.clone()), item)
-                .is_some()
-            {
+        for item in &live {
+            if old.insert((&item.key, &item.end), item).is_some() {
                 return Err(Error::Verification);
             }
         }
         let mut additions = vec![];
         for item in self.0.get_mut(&role).into_iter().flatten() {
-            let key = (item.key.clone(), item.end.clone());
+            let key = (&item.key, &item.end);
             if old.get(&key).is_some_and(|entry| entry.value == item.value) {
                 let entry = old.remove(&key).ok_or(Error::Verification)?;
                 if reusable_duration(item.until, entry.until, start, finish, margin) {
                     continue;
                 }
-                // Pace optional lease extensions for wide interval maps.
+                // Pace optional lease extensions across large generations.
                 // A reused element must cover the next guard with room
                 // to spare, and must still end before its own deadline.
                 // Never pace additions, removals or shorter cutoffs.
                 let upper = finish.saturating_add(entry.until);
                 let lower = start.saturating_add(entry.until);
-                if role.interval()
-                    && additions.len() >= 256
+                if additions.len() >= 256
                     && lower > reserve_until
                     && upper.saturating_add(margin) <= item.until
                 {
@@ -357,7 +392,7 @@ impl Manifest {
             }
             additions.push(item.clone());
         }
-        Ok((old.into_values().collect(), additions))
+        Ok((old.into_values().cloned().collect(), additions))
     }
     pub fn verify(&self, bank: Bank, margin: u64) -> Result<()> {
         for role in ROLES {
@@ -367,7 +402,7 @@ impl Manifest {
             let start = clock::boot_ms();
             let mut found = role.dump(bank)?;
             let finish = clock::boot_ms();
-            let mut expected = self.0.get(&role).cloned().unwrap_or_default();
+            let mut expected: Vec<_> = self.0.get(&role).into_iter().flatten().collect();
             if expected.len() != found.len() {
                 return Err(Error::ElementCount);
             }

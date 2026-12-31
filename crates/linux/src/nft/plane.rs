@@ -20,6 +20,8 @@ use std::{
     net::IpAddr,
 };
 
+mod networks;
+use networks::Networks;
 mod translation;
 use translation::Relay;
 pub use translation::{Mapping, Translation};
@@ -350,11 +352,11 @@ impl Cell {
         Ok(())
     }
 
-    fn emit(&self, path: Path, out: &mut Manifest) -> Result<()> {
+    fn emit(&self, path: Path, out: &mut Manifest, networks: &Networks) -> Result<()> {
         let until = self.basis.until()?;
         if let Some(relay) = path.relay {
             relay.emit(self, path, out)?;
-        } else {
+        } else if !networks.emit_cell(self, path, out)? {
             self.leg(path, self.region, out)?;
         }
         out.push(
@@ -546,6 +548,7 @@ pub struct Plane {
     paths: BTreeMap<(u32, Family), PathProof>,
     mappings: Vec<Mapping>,
     cells: BTreeMap<Path, Vec<Cell>>,
+    networks: Networks,
     pub unsupported: usize,
     pub(super) continuity: Option<u64>,
 }
@@ -722,13 +725,15 @@ impl Plane {
             }
             result.cells.insert(path, partition.cells);
         }
+        result.networks = Networks::collect(&result, previous, issue)?;
         Ok(result)
     }
     pub fn manifest(&self) -> Result<Manifest> {
         let mut result = Manifest::default();
+        self.networks.emit(&mut result)?;
         for (path, cells) in &self.cells {
             for cell in cells {
-                cell.emit(*path, &mut result)?
+                cell.emit(*path, &mut result, &self.networks)?
             }
         }
         Ok(result)
