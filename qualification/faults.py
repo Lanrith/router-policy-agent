@@ -123,6 +123,10 @@ def main():
         )
         require(not empty()["armed"], "rollback rearmed writer")
         run(RECOVER, "arm", "--owner-revision", k.OWNER)
+        require(
+            not (k.STORE / "withdrawn").exists(),
+            "re-arming retained an old absence receipt",
+        )
         with k.daemon("helper", "serve", k.SOCK):
             rejected(queue(before))
             accepted(peers, False)

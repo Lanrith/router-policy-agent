@@ -120,8 +120,22 @@ impl Owner {
         .await?)
     }
 
+    fn emergency_proof(&mut self) -> bool {
+        if self.mode != Mode::Enforce {
+            return false;
+        }
+        let Ok(readback) = control::withdrawal(&self.owner_revision) else {
+            return false;
+        };
+        self.health.inspected = None;
+        self.health.inspected_ms = Some(readback.inspected_ms);
+        self.health.inspection = Some(readback);
+        self.health.record("emergency_disabled", false);
+        true
+    }
+
     async fn withdraw(&mut self) -> Result<()> {
-        if self.mode == Mode::Shadow {
+        if self.mode == Mode::Shadow || self.emergency_proof() {
             return Ok(());
         }
         let start = Instant::now();
@@ -232,6 +246,11 @@ impl Owner {
             self.health.report.contributions = 0;
             self.health.last_invalidation = Some((clock::sample().utc_ms, reason.clone()));
         }
+        if matches!(error, Failure::Writer(linux::writer::Error::Disabled))
+            && self.emergency_proof()
+        {
+            return;
+        }
         self.health.record(&reason, !wait);
         if first && !wait {
             event(&reason, self.health.failures)
@@ -321,7 +340,9 @@ impl Owner {
                 }
             }
             Err(error) => {
-                self.health.record(&error.to_string(), true);
+                if !self.emergency_proof() {
+                    self.health.record(&error.to_string(), true);
+                }
                 ipc::Receipt {
                     accepted: false,
                     sequence: 0,
@@ -430,7 +451,9 @@ pub(crate) async fn serve() -> Result<()> {
                     && owner.health.last_directory_ms.is_none_or(|ms|report.attempt_ms>=ms);
                 if accepted {
                     owner.health.reader_failure=Some(report);
-                    owner.health.record("reader_failure",true);
+                    if owner.health.reason!="emergency_disabled" {
+                        owner.health.record("reader_failure",true);
+                    }
                 }
                 let _=reply.send(ipc::Receipt{accepted,sequence:0});
             }

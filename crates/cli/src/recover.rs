@@ -26,9 +26,9 @@ enum Command {
 pub async fn start(options: Options) -> Result<()> {
     identity("root")?;
     // Persist disablement before reading potentially broken configuration.
-    if matches!(options.command, Command::Disable) {
-        control::disabled()?
-    }
+    let disarmed = matches!(options.command, Command::Disable)
+        .then(control::disabled)
+        .transpose()?;
     let config = config()?;
     let site = config.installation.as_ref().ok_or(Failure::Mode)?;
     let seal = contract(site)?;
@@ -44,6 +44,9 @@ pub async fn start(options: Options) -> Result<()> {
             proof
         }
     };
+    if let Some(lock) = disarmed {
+        lock.confirm(&site.owner_revision, &readback)?;
+    }
     output(
         &json!({"schema":1,"armed":control::require_arm(&site.owner_revision).is_ok(),
         "installation":readback,"independent_forwarding":"requires_packet_control"}),

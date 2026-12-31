@@ -319,8 +319,33 @@ def boot(peers):
         "router-policy-collector.service",
         "router-policy-helper.service",
     )
-    time.sleep(0.6)
+    service.wait_for(
+        lambda status: (
+            status["state"] == "disabled" and status["installation"] == "verified_empty"
+        )
+    )
+    require(
+        ctl(
+            "show", "-p", "ExecMainStatus", "--value", "router-policy-reconcile.service"
+        )
+        == "0",
+        "reconciler restart failed",
+    )
     require(not Path(k.SOCK).exists(), "disarmed helper opened")
+    # A stale receipt, even root-owned and syntactically valid, cannot
+    # assert successful disablement after a reboot or a new owner.
+    receipt = k.STORE / "withdrawn"
+    proof = json.loads(receipt.read_bytes())
+    for field, replacement in [
+        ("boot", "unrelated-boot"),
+        ("owner_revision", "f" * 64),
+    ]:
+        k.save(receipt, proof | {field: replacement})
+        service.wait_for(lambda h: h["installation"] == "unverified")
+        probe(peers, 0, 4, 9000, False)
+        k.save(receipt, proof)
+        service.wait_for(lambda h: h["state"] == "disabled")
+    active("reconcile", "collector")
     probe(peers, 0, 4, 9000, False)
     require(
         not json.loads(run(k.PREFIX + "recover", "verify"))["armed"], "restart rearmed"

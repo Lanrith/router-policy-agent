@@ -202,6 +202,7 @@ impl Health {
                     _ => "unverified",
                 };
                 let state = match self.reason.as_str() {
+                    "emergency_disabled" if installation == "verified_empty" => "disabled",
                     "initializing" | "waiting" | "clock_untrusted" => "waiting",
                     "installation_unverified" | "ipc_timeout" | "ipc_transport" => "unverified",
                     _ if installation == "unverified" && mode == Mode::Enforce => "unverified",

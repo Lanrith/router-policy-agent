@@ -1,8 +1,12 @@
 //! Persistent local interlock independent of the agent, directory and helper.
 //! Absence of a valid owner-specific arm record always means disabled.
-use crate::{files, nft::plane::DYNAMIC, writer::Error};
+use crate::{
+    files,
+    nft::plane::DYNAMIC,
+    writer::{Error, Outcome, Readback},
+};
 use reconcile::config::is_digest;
-use rustix::fs::{Mode, OFlags, open, openat, renameat};
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -60,7 +64,98 @@ fn lock(dir: &File) -> Result<()> {
     dir.try_lock().map_err(|_| Error::Authority)
 }
 
-pub fn disabled() -> Result<()> {
+/// Only negative observations can cross this boundary. A root operator
+/// may verify an empty installation without a running writer. The receipt
+/// expires on reboot, re-arming or a change of owner revision.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Withdrawal {
+    schema: u8,
+    boot: String,
+    owner_revision: String,
+    observation: Readback,
+}
+
+const RECEIPT: &str = "withdrawn";
+
+fn boot() -> Result<String> {
+    let id =
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| Error::Authority)?;
+    if id.trim().len() != 36 {
+        return Err(Error::Authority);
+    }
+    Ok(id.trim().to_owned())
+}
+
+fn absent() -> bool {
+    matches!(std::fs::symlink_metadata(Path::new(CONTROL).join("armed")),
+         Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
+
+fn forget(dir: &File) -> Result<()> {
+    match unlinkat(dir, RECEIPT, AtFlags::empty()) {
+        Ok(()) => dir.sync_all().map_err(|_| Error::Authority),
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        _ => Err(Error::Authority),
+    }
+}
+
+fn empty(value: &Readback) -> bool {
+    value.outcome == Outcome::Empty
+        && value.entries == 0
+        && value.revision.is_none()
+        && value.remaining_ms == 0
+        && value.unsupported == 0
+        && value.inspected_ms != 0
+}
+
+pub fn withdrawal(revision: &str) -> Result<Readback> {
+    let dir = directory(Path::new(CONTROL), 0, 0o022)?;
+    dir.try_lock_shared().map_err(|_| Error::Authority)?;
+    if !absent() {
+        return Err(Error::Verification);
+    }
+    let data = files::read(&Path::new(CONTROL).join(RECEIPT), 1024, Some(0), false)
+        .map_err(|_| Error::Verification)?;
+    let record: Withdrawal =
+        policy::strict::decode(&data, 1024).map_err(|_| Error::Verification)?;
+    if record.schema != 1
+        || record.boot != boot()?
+        || record.owner_revision != revision
+        || !empty(&record.observation)
+    {
+        return Err(Error::Verification);
+    }
+    Ok(record.observation)
+}
+
+/// Keep the arm lock through kernel inspection. An overlapping recovery
+/// may not reuse an observation from before a new writer was authorized.
+pub struct Disarmed(File);
+
+impl Disarmed {
+    pub fn confirm(self, revision: &str, observation: &Readback) -> Result<()> {
+        if !absent() || !is_digest(revision) || !empty(observation) {
+            return Err(Error::Verification);
+        }
+        let value = Withdrawal {
+            schema: 1,
+            boot: boot()?,
+            owner_revision: revision.to_owned(),
+            observation: observation.clone(),
+        };
+        forget(&self.0)?;
+        write(
+            &self.0,
+            RECEIPT,
+            &serde_json::to_vec(&value).map_err(|_| Error::Authority)?,
+            0o644,
+        )?;
+        self.0.sync_all().map_err(|_| Error::Authority)
+    }
+}
+
+pub fn disabled() -> Result<Disarmed> {
     let dir = directory(Path::new(CONTROL), 0, 0o022)?;
     lock(&dir)?;
     match renameat(&dir, "armed", &dir, "disabled") {
@@ -68,10 +163,11 @@ pub fn disabled() -> Result<()> {
         Err(_) => return Err(Error::Authority),
     }
     dir.sync_all().map_err(|_| Error::Authority)?;
-    if !matches!(Path::new(CONTROL).join("armed").try_exists(), Ok(false)) {
+    if !absent() {
         return Err(Error::Disabled);
     }
-    Ok(())
+    forget(&dir)?;
+    Ok(Disarmed(dir))
 }
 
 pub fn arm(revision: &str) -> Result<()> {
@@ -80,6 +176,7 @@ pub fn arm(revision: &str) -> Result<()> {
     }
     let dir = directory(Path::new(CONTROL), 0, 0o022)?;
     lock(&dir)?;
+    forget(&dir)?;
     let nonce =
         std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| Error::Authority)?;
     let item = Arm {
