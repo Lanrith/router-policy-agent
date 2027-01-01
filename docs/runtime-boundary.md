@@ -1,5 +1,3 @@
-> **Historical Go documentation.** For the Rust implementation, start with the [current guide](../README.md) and [operator procedures](operations.md).
-
 # Local transport and durable state
 
 The client-facing TUN backend is described in [TUN policy integration](tun-policy.md).

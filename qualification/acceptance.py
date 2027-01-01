@@ -11,8 +11,7 @@ from pathlib import Path
 from qualification import performance as perf
 from qualification.performance import Blocked, decode, keys, number, require, sha
 
-# Each case is a test of all the assertions under the corresponding
-# procedure in the specification. A rerun never erases an observed violation.
+# Case names are part of the signed evidence format. Keep the identifiers stable.
 CASES = {
     "T01": "baseline h_x_m_spare first_match live_membership ordered_catchall static_takeover syn_only return_veto guards_logs",
     "T02": "host cidr network internet endpoint_union overlap_orders expiry_boundaries ranges invalid_documents fuzz",

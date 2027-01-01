@@ -7,15 +7,24 @@
       "peer": {"network": "home"},
       "protocol": "tcp",
       "ports": [443, {"from": 8000, "to": 8010}],
-      "reason": "Home viewers can reach this camera"
+      "reason": "Home viewers can reach the camera"
     },
     {
-      "id": "diagnostic-echo",
+      "id": "updates",
       "direction": "from_device",
-      "peer": {"cidr": "2001:db8:40::/56"},
+      "peer": {"internet": true},
+      "protocol": "tcp",
+      "ports": [443],
+      "reason": "Download vendor updates"
+    },
+    {
+      "id": "remote-diagnostics",
+      "direction": "to_device",
+      "peer": {"cidr": "2001:db8:77::/48"},
       "protocol": "icmpv6",
       "types": [128],
-      "reason": "Check reachability of the lab subnet"
+      "expires_at": "2026-12-23T10:00:00Z",
+      "reason": "Temporary echo requests from the test site"
     }
   ]
 }

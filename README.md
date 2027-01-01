@@ -60,16 +60,22 @@ extension. The legacy Go tree and its original examples remain for source
 history. Cargo, the release builder and the independent oracle use the Rust
 workspace and schema 3 fixtures.
 
-## Review and qualification
+## Documentation
 
-* [Specification](docs/policy-agent-specification.md) defines observable behavior.
-* [Migration checklist](docs/policy-agent-migration.md) lists the owner decisions.
-* [Operator guide](docs/operations.md) covers evidence, review, startup, diagnostics and emergency withdrawal.
-* [Qualification guide](docs/qualification.md) maps the executable tests to the release gates.
-* [Physical evidence](docs/physical-evidence.md) explains the offline signed evidence reviewer.
-* [Security maintenance](docs/security-maintenance.md) describes packaging and authenticated release admission.
+* [Operating the agent](docs/operations.md) covers the policy format, service roles, evidence, migration, diagnostics and recovery.
+* [Building and verifying a release](docs/security-maintenance.md) covers locked dependencies, reproducible packages and provenance.
 
-Use make help for the complete target list. Run privileged packet tests
-only in disposable environments. The supported paired layout uses sibling
-checkouts named router-policy-agent-rust and lanrith-rust. Pass LANRITH to
-make when the platform checkout is elsewhere.
+The other guides under `docs/` describe the original Go implementation
+through v0.1.26. Its configuration and operating procedures differ from
+the Rust agent.
+
+## Testing
+
+The Rust workspace contains the implementation, unit tests and kernel
+publication tests. The [qualification harness](qualification/README.md)
+uses Python to boot isolated guests, run real services, and compare
+packet delivery with an independent model. It also verifies signed lab
+results. None of the harness is installed by the Debian packages.
+
+Run `make help` for available checks. By default paired tests look for
+Lanrith in `../lanrith-rust`. Set `LANRITH` to use a different checkout.

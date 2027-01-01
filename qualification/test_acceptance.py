@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import re
 import subprocess
 import tempfile
 import unittest
@@ -168,20 +167,59 @@ class Acceptance(unittest.TestCase):
             self.root, self.data, self.root / "synthetic.img", "a" * 40, "b" * 40
         )
 
-    def test_links_match_the_approved_specification(self):
-        specification = (
-            Path(__file__).resolve().parents[1] / "docs/policy-agent-specification.md"
-        )
-        rows = {}
-        for line in specification.read_text().splitlines():
-            if line.startswith("| AC"):
-                rows[line.split("|")[1].strip()] = re.findall(r"\[(T\d\d)\]", line)
-        self.assertEqual(rows, gate.catalogue()["criteria"])
-        section = specification.read_text().split("#### T12 ")[1].split("## 11.")[0]
-        self.assertEqual(
-            len(gate.CASES["T12"].split()),
-            len(re.findall(r"^\| ", section, re.MULTILINE)) - 2,
-        )
+    def test_required_evidence_contract(self):
+        # Independent expectations for the released evidence format. Reading
+        # the implementation's tables here would silently allow dropped gates.
+        expected = {
+            "AC01": ["T01", "T03"],
+            "AC02": ["T01", "T02", "T07"],
+            "AC03": ["T01", "T08", "T09", "T11"],
+            "AC04": ["T03", "T05"],
+            "AC05": ["T04", "T05", "T12"],
+            "AC06": ["T01", "T02", "T06", "T07"],
+            "AC07": ["T02", "T06"],
+            "AC08": ["T02", "T07"],
+            "AC09": ["T06", "T07"],
+            "AC10": ["T03", "T05", "T08", "T11"],
+            "AC11": ["T05", "T07", "T08"],
+            "AC12": ["T09"],
+            "AC13": ["T08", "T10"],
+            "AC14": ["T03", "T04", "T10", "T11"],
+            "AC15": ["T08", "T09"],
+            "AC16": ["T12"],
+            "AC17": ["T01", "T12"],
+            "AC18": ["T12"],
+            "AC19": ["T11"],
+        }
+        catalogue = gate.catalogue()
+        self.assertEqual(catalogue["criteria"], expected)
+        procedures = catalogue["procedures"]
+        counts = (9, 10, 12, 12, 8, 9, 13, 14, 6, 9, 6, 25)
+        self.assertEqual(set(procedures), {p for row in expected.values() for p in row})
+        for index, count in enumerate(counts, 1):
+            cases = procedures[f"T{index:02}"]
+            self.assertEqual(len(cases), count)
+            self.assertEqual(len(set(cases)), count)
+        self.assertEqual(procedures["T12"], [f"radius_{n:02}" for n in range(1, 26)])
+
+    def test_missing_case_blocks_each_stage(self):
+        for stage in ("vm", "isolated_lab"):
+            record = self.data[stage]["evidence"]["verdicts"]
+            path = self.root / record["file"]
+            original = path.read_bytes()
+            for procedure, cases in gate.catalogue()["procedures"].items():
+                data = json.loads(original)
+                del data[procedure][cases[-1]]
+                bad = canonical(data)
+                path.write_bytes(bad)
+                record["sha256"] = digest(bad)
+                with (
+                    self.subTest(stage=stage, procedure=procedure),
+                    self.assertRaises(p.Blocked),
+                ):
+                    self.review()
+            path.write_bytes(original)
+            record["sha256"] = digest(original)
 
     def test_exact_limits_and_nearest_rank(self):
         measured = self.review()["performance"]

@@ -14,27 +14,18 @@ fn group(rules: Value) -> Result<Group, Invalid> {
 }
 
 #[test]
-fn t02_specification_examples_compile_verbatim() {
-    let spec = include_str!("../../../docs/policy-agent-specification.md");
-    let mut examples = spec
-        .split("## 4. Directory policy")
-        .nth(1)
-        .unwrap()
-        .split("## 5. Time")
-        .next()
-        .unwrap()
-        .split("```json\n")
-        .skip(1)
-        .map(|text| Group::parse(text.split("```").next().unwrap().as_bytes()).unwrap());
-    let camera = examples.next().unwrap();
+fn t02_shipped_group_examples_compile_verbatim() {
+    let camera = Group::parse(include_bytes!("../../../examples/v3/camera.json")).unwrap();
     assert_eq!(camera.rules().len(), 3);
     assert_eq!(camera.rules()[1].peer(), &Peer::Internet);
     assert_eq!(
         camera.rules()[2].expires_ms(),
         utc_millis("2026-12-23T10:00:00Z")
     );
-    assert_eq!(examples.next().unwrap().rules()[0].service(), &Service::All);
-    assert!(examples.next().is_none());
+    let maintenance =
+        Group::parse(include_bytes!("../../../examples/v3/maintenance.json")).unwrap();
+    assert_eq!(maintenance.rules().len(), 1);
+    assert_eq!(maintenance.rules()[0].service(), &Service::All);
 }
 
 #[test]

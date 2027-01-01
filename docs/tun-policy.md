@@ -1,5 +1,3 @@
-> **Historical Go documentation.** For the Rust implementation, start with the [current guide](../README.md) and [operator procedures](operations.md).
-
 # TUN policy integration
 
 Lanrith builds the ordered access program into nftables. The TUN helper publishes

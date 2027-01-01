@@ -72,6 +72,6 @@ automatic approval until the protected controller and component policies
 have been verified together.
 
 On any accepted source, compiler, dependency, firewall or image change,
-rebuild the evidence and repeat [qualification](qualification.md) for
+rebuild the evidence and repeat [qualification](../qualification/README.md) for
 the resulting revision. A successful component publication never satisfies
 the physical deployment gates by itself.

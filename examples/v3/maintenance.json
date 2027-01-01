@@ -1,0 +1,12 @@
+{
+  "schema_version": 3,
+  "rules": [
+    {
+      "id": "maintenance",
+      "direction": "from_device",
+      "peer": {"host": "10.30.0.5"},
+      "protocol": "all",
+      "reason": "All permitted routed IP protocols to the test host"
+    }
+  ]
+}

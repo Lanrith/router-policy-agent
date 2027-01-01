@@ -1,5 +1,3 @@
-> **Historical Go documentation.** For the Rust implementation, start with the [current guide](../README.md) and [operator procedures](operations.md).
-
 # Read-only policy observations
 
 The helper optionally accepts a third systemd activation descriptor named

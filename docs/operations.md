@@ -1,8 +1,8 @@
-# Operating the schema 3 candidate
+# Operating the schema 3 policy agent
 
-This procedure is for an isolated lab and a reviewed Lanrith image. Keep
-the existing router and its configuration in service while qualifying a
-candidate elsewhere. Do not run the generated firewall files on a live router.
+Installations start disabled. Review admission and forwarding changes
+separately and test them on isolated equipment before deploying a signed
+image. Keep an independent recovery path to the previous image.
 
 ## Who can do what
 
@@ -107,12 +107,32 @@ Credentials in the guest tests are generated for disposable fixtures only.
    reserve can be required by a particular workload. Keep enforcement
    off if the measurements do not substantiate it.
 
-A complete schema 3 group uses one UTF-8 policy value. Duplicate JSON keys,
-invalid rules and ambiguous fields invalidate the group. Use network, host,
-cidr or internet for exactly one peer selector. A reason explains a rule
-to people and has no matching effect. The example camera group is in
-[examples/v3](../examples/v3/camera.json). Inspect the warning list for
-Internet ingress, zero prefixes and all-protocol grants.
+### Directory policy format
+
+Each direct group has one UTF-8 JSON document with `schema_version` set
+to `3` and a `rules` array. An empty array withdraws the group. A bad
+rule, duplicate key or unknown field invalidates the whole group. The
+maximum is 16 KiB per document and 64 rules per group.
+
+| Rule field | Meaning |
+| --- | --- |
+| `id` | Unique within the group. Use 1–64 ASCII letters, digits, dots, underscores or hyphens. |
+| `direction` | `to_device` allows the peer to initiate. `from_device` allows the device to initiate. |
+| `peer` | Select exactly one `host`, canonical `cidr`, named `network` or `internet` set to true. A missing network deactivates only the affected rule. |
+| `protocol` | One of `tcp`, `udp`, `icmp`, `icmpv6` or explicit `all`. |
+| `ports` | Required only for TCP and UDP. Supply destination ports from 1 to 65535 or inclusive ranges with `from` and `to`. |
+| `types` | Required only for ICMP or ICMPv6. Supply integer types from 0 to 255. |
+| `reason` | A human description of 1–256 printable characters. It has no effect on matching. |
+| `expires_at` | Optional UTC deadline in `YYYY-MM-DDTHH:MM:SSZ` form. Earlier evidence deadlines still apply. |
+
+The [camera example](../examples/v3/camera.json) shows separate directions,
+port ranges and a fixed expiry. The [maintenance example](../examples/v3/maintenance.json)
+matches any eligible protocol for one host. Check warnings for Internet
+ingress, zero prefixes and all-protocol rules before approving a group.
+Either endpoint can supply a matching permission. Removal of one contribution
+leaves independently authorized flows intact.
+
+### Directory credentials
 
 The reader opens the credential files on each attempt. Restart the reader
 unit after rotating its systemd credential sources so it receives a new
