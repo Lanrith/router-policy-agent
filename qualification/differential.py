@@ -1,4 +1,4 @@
-"""T01 and T09 against disabled baselines in one disposable forwarding domain."""
+"""T01, T02 and T09 against disabled baselines in one disposable forwarding domain."""
 
 import hashlib
 import json
@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from qualification import endpoint_union
 from qualification import kernel as k
 from qualification.network import ask, endpoint, ip, mac, probe, require, run, topology
 from qualification.oracle import Flow, Host, Lease, Rule, decide
@@ -184,6 +185,9 @@ def main():
             "T01 exact camera delivery, wrong final MAC and reverse initiation passed",
             flush=True,
         )
+
+        with t.owner("endpoint-union", [], ()):
+            t.version = endpoint_union.exercise(peers, t.version)
 
         ordered = [
             "ip saddr 192.0.2.3 ip daddr 198.51.100.2 tcp dport 443 counter drop",
