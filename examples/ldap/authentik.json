@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "issuer": "authentik-lab",
+  "provider": "authentik",
+  "endpoint": "192.0.2.10:636",
+  "server_name": "directory0.example.test",
+  "transport": "ldaps",
+  "bind_dn": "cn=policy-reader,ou=users,dc=example,dc=test",
+  "mapping": {
+    "devices": {
+      "dn": "ou=users,dc=example,dc=test",
+      "scope": "subtree",
+      "class": "user"
+    },
+    "groups": {
+      "dn": "ou=groups,dc=example,dc=test",
+      "scope": "subtree",
+      "class": "group"
+    },
+    "id": "uid",
+    "enrollment": {
+      "name": "lanrithEnrollment",
+      "value": "mab"
+    },
+    "key": "macAddress",
+    "mac": "macAddress",
+    "active": "ak-active",
+    "members": "member",
+    "backlinks": "memberOf",
+    "policy": "lanrithPolicy"
+  },
+  "page_size": 0,
+  "timeout_ms": 10000,
+  "replica_lag_ms": 2000,
+  "qualification": "lab-visibility-1"
+}

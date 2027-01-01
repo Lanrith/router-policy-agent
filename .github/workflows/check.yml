@@ -20,145 +20,65 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 packaging/check-maintenance.py
-  toolchains:
+  rust:
+    name: Locked Rust build, Clippy, tests and fuzzing
     needs: maintenance
     runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.config.outputs.matrix }}
-      integration-image: ${{ steps.config.outputs.integration-image }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - id: config
+      - name: Use the reviewed toolchain
         run: |
-          python3 - <<'PYCONFIG'
-          import json,os,re
-          v=json.load(open('.github/toolchains.json'))
-          assert set(v)=={'go','integration_image'} and set(v['go'])=={'current','previous'}
-          assert all(re.fullmatch(r'1[.](26|27)[.][0-9]+',x) for x in v['go'].values())
-          assert open('.go-version').read().strip()==v['go']['current']
-          assert re.fullmatch(r'docker[.]io/library/golang@sha256:[0-9a-f]{64}',v['integration_image'])
-          with open(os.environ['GITHUB_OUTPUT'],'a') as stream:
-              stream.write('matrix='+json.dumps({'include':[{'go':version,'role':role} for role,version in sorted(v['go'].items())]})+'\n')
-              stream.write('integration-image='+v['integration_image']+'\n')
-          PYCONFIG
-  test:
-    needs: toolchains
-    name: Test (Go ${{ matrix.go }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.toolchains.outputs.matrix) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: ${{ matrix.go }}
-          cache: false
-      - name: Module integrity
-        run: |
-          go mod verify
-          go mod tidy
-          # Packaging records notices for the complete locked graph, including modules
-          # outside the Linux build. Keep its authenticated checksums in source too.
-          go mod download all
-          git diff --exit-code
-      - name: Formatting
-        if: matrix.role == 'current'
-        run: test -z "$(gofmt -l cmd internal)"
-      - name: Build and vet
-        run: |
-          make build
-          make vet
-      - name: Race and shuffled tests including Linux IPC
-        run: go test -race -shuffle=on -count=1 -tags integration -coverprofile=coverage.out ./...
-      - name: Fuzz properties
-        if: matrix.role == 'current'
-        run: make fuzz
-  integration:
-    needs: toolchains
-    name: Isolated Linux UID boundary
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    container:
-      image: ${{ needs.toolchains.outputs.integration-image }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: false
-      - name: Qualify actual unprivileged peer and durable state
-        run: |
-          test "$(id -u)" = 0
-          go test -race -shuffle=on -count=1 -tags integration -coverprofile=coverage.out ./...
-      - name: Core coverage floor
-        run: |
-          go tool cover -func=coverage.out | awk '/total:/ { sub(/%/, "", $3); if ($3 < 80) exit 1 }'
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          rustc -V | grep -F 'rustc 1.101.0 '
+      - run: make build check
+      - run: git diff --exit-code
   kernel:
+    name: Isolated nftables generation transactions
     needs: maintenance
-    name: Isolated nftables transactions
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Qualify actual kernel expiry and atomic owned updates
-        run: ROUTER_POLICY_REQUIRE_HEADER_TEST=1 make kernel
-      - name: Qualify non-root IPC through the actual guarded native backend
-        run: make kernel-service
-  lint:
-    needs: maintenance
-    name: Lint
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: false
-      - name: Pinned static and security linters
+      - name: Use the reviewed toolchain
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
-          golangci-lint run --build-tags integration,kernel,servicekernel ./...
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          rustc -V | grep -F 'rustc 1.101.0 '
+      - run: sudo apt-get update && sudo apt-get install --yes nftables iproute2
+      - run: make kernel NETLINK_FLAGS=--hosted
   security:
+    name: Cargo lockfile integrity, RustSec and license inventory
     needs: maintenance
-    name: Vulnerability check
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: false
-      - name: Pinned vulnerability scan
-        run: python3 packaging/check-go-security.py --output "$RUNNER_TEMP/go-security-source.json" ./...
-      - name: Retain Go admission evidence
+      - name: Use the reviewed toolchain
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          rustc -V | grep -F 'rustc 1.101.0 '
+      - run: cargo install --locked cargo-audit --version 0.23.0
+      - run: make security
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: go-security-source
-          path: ${{ runner.temp }}/go-security-*
-          if-no-files-found: warn
-          retention-days: 1
+          name: cargo-admission
+          path: |
+            target/rustsec.json
+            target/THIRD-PARTY-NOTICES
+          if-no-files-found: error
+          retention-days: 7
 
   required:
     name: Required checks
     if: always()
-    needs: [maintenance, toolchains, test, integration, kernel, lint, security]
+    needs: [maintenance, rust, security, kernel]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every qualification gate

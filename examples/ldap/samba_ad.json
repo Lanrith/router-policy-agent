@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "issuer": "samba_ad-lab",
+  "provider": "samba_ad",
+  "endpoint": "192.0.2.12:636",
+  "server_name": "directory2.example.test",
+  "transport": "ldaps",
+  "bind_dn": "CN=policy-reader,CN=Users,DC=example,DC=test",
+  "mapping": {
+    "devices": {
+      "dn": "OU=Devices,DC=example,DC=test",
+      "scope": "subtree",
+      "class": "user"
+    },
+    "groups": {
+      "dn": "OU=Policies,DC=example,DC=test",
+      "scope": "subtree",
+      "class": "group"
+    },
+    "id": "objectGUID",
+    "enrollment": {
+      "name": "employeeType",
+      "value": "mab"
+    },
+    "key": "telephoneNumber",
+    "mac": "telephoneNumber",
+    "active": "userAccountControl",
+    "members": "member",
+    "backlinks": "memberOf",
+    "policy": "description"
+  },
+  "page_size": 500,
+  "timeout_ms": 10000,
+  "replica_lag_ms": 2000,
+  "qualification": "lab-visibility-1"
+}
