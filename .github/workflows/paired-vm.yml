@@ -74,7 +74,7 @@ jobs:
         working-directory: agent
         run: |
           set -o pipefail
-          make integration capacity LANRITH=../platform 2>&1 | tee "$RUNNER_TEMP/capacity.log"
+          make integration capacity NETLINK_FLAGS=--hosted LANRITH=../platform 2>&1 | tee "$RUNNER_TEMP/capacity.log"
       - name: Qualify the package payloads without installing anything on a router
         run: |
           python3 platform/scripts/qualify/policy_agent.py --agent agent \

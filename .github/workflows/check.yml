@@ -49,7 +49,7 @@ jobs:
           rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
           rustc -V | grep -F 'rustc 1.101.0 '
       - run: sudo apt-get update && sudo apt-get install --yes nftables iproute2
-      - run: make kernel
+      - run: make kernel NETLINK_FLAGS=--hosted
   security:
     name: Cargo lockfile integrity, RustSec and license inventory
     needs: maintenance

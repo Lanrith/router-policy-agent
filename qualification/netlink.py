@@ -27,6 +27,11 @@ exec env RPA_DISPOSABLE_NET=1 "$1" "$2" --ignored --nocapture
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lanrith", type=Path)
+    parser.add_argument(
+        "--hosted",
+        action="store_true",
+        help="use non-interactive sudo for only the namespace launcher on a disposable CI runner",
+    )
     parser.add_argument("--capacity", action="store_true")
     parser.add_argument("--contention", action="store_true")
     args = parser.parse_args()
@@ -67,10 +72,14 @@ def main():
         for obj in map(json.loads, result.stdout.splitlines())
         if obj.get("executable")
     ]
+    # Ubuntu's hosted runner can refuse an unprivileged UID mapping.
+    # Build as the runner. Keep every namespace and the loopback check in
+    # both paths. A failed setup must never fall back to the host network.
+    launcher = ["sudo", "-n", "--", "/usr/bin/unshare"] if args.hosted else ["unshare"]
     with contended() if args.contention else nullcontext():
         run = subprocess.run(
             [
-                "unshare",
+                *launcher,
                 "--user",
                 "--map-root-user",
                 "--net",

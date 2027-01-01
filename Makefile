@@ -42,17 +42,17 @@ security:
 
 ## kernel: Prove kernel generation fencing inside a fresh network namespace
 kernel:
-	python3 qualification/netlink.py
+	python3 qualification/netlink.py $(NETLINK_FLAGS)
 
 ## integration: Qualify publication against the paired Lanrith compiler
 integration: kernel
-	python3 qualification/netlink.py --lanrith "$(LANRITH)"
+	python3 qualification/netlink.py $(NETLINK_FLAGS) --lanrith "$(LANRITH)"
 
 ## capacity: Time the example limits on the local CPU and an isolated kernel
 capacity:
 	$(CARGO) test --locked --release -p linux --test capacity t11_example -- --ignored --nocapture
-	python3 qualification/netlink.py --lanrith "$(LANRITH)" --capacity
-	python3 qualification/netlink.py --lanrith "$(LANRITH)" --capacity --contention
+	python3 qualification/netlink.py $(NETLINK_FLAGS) --lanrith "$(LANRITH)" --capacity
+	python3 qualification/netlink.py $(NETLINK_FLAGS) --lanrith "$(LANRITH)" --capacity --contention
 
 ## providers: Run local OpenLDAP and Samba AD transport and schema checks
 providers: build
