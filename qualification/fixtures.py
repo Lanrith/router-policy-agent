@@ -167,6 +167,8 @@ if __name__ == "__main__":
             "runtime/radius/journal.py",
             "runtime/policy/leases.py",
             "runtime/policy/paths.py",
+            "runtime/translation/translation_runtime.py",
+            "contracts/release/release.py",
             "runtime/policy/provider.py",
             "runtime/network/wan_runtime.py",
             "contracts/network/wan.py",

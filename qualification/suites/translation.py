@@ -231,21 +231,32 @@ def tunnel_routes(routes):
     ]
 
 
-@contextmanager
-def synthetic_translator(mapping):
+def attach_translator(manifest, uid):
+    """Use the same TUN flags and ownership checks as the installed translator."""
+    from lanrith.runtime.translation import translation_runtime
+
+    index = translation_runtime.create_link(manifest, uid)
+    require(translation_runtime.existing(manifest, uid) == index, "translator link")
+    ip("link", "set", manifest["interface"], "up")
+
+
+def synthetic_manifest(mapping):
+    """Use the same account, link and process lifecycle for both TAYGA suites."""
     name = mapping["interface"]
     address = mapping["ipv4"][:-1] + "1"
-    path = Path("/run", name + ".conf")
-    path.write_text(
+    text = (
         f"tun-device {name}\nipv4-addr {address}\nipv6-addr fd00:ff{name[-2:]}::1\n"
         f"prefix {mapping['prefix']}\nmap {mapping['ipv4']} {mapping['ipv6']}\nudp-cksum-mode calc\n"
     )
-    ip("tuntap", "add", "dev", name, "mode", "tun", "user", "nobody")
-    ip("link", "set", name, "up")
-    ip("route", "add", mapping["ipv4"] + "/32", "dev", name)
-    ip("-6", "route", "add", mapping["prefix"], "dev", name)
-    with tayga(name, path, "nobody"):
-        yield
+    return {
+        "interface": name,
+        "config": f"/run/{name}.conf",
+        "text": text,
+        "config_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "state_directory": f"/run/lanrith-{name}",
+        "routes": [mapping["ipv4"] + "/32", mapping["prefix"]],
+        "addresses": [],
+    }
 
 
 @contextmanager
@@ -335,9 +346,12 @@ def exercise(peers, client, start):
 def tunnel():
     """Exercise the translator with synthetic routes in both directions."""
     require(os.getpid() == 1, "Requires disposable guest TUN devices")
+    sys.path.insert(0, "/work/installed/usr/lib/lanrith")
     with topology() as peers, ExitStack() as stack:
-        for mapping in json.loads(Path("/work/relays.json").read_bytes()):
-            stack.enter_context(synthetic_translator(mapping))
+        for index, mapping in enumerate(
+            json.loads(Path("/work/relays.json").read_bytes())
+        ):
+            stack.enter_context(translator(synthetic_manifest(mapping), index))
         k.provision(
             {"schema": 1, "mode": "enforce", "installation": k.site()},
             "/work/tunnel.nft",
@@ -482,8 +496,7 @@ def translator(item, index):
     state = Path(item["state_directory"])
     state.mkdir(parents=True, exist_ok=True)
     os.chown(state, uid, 65534)
-    ip("tuntap", "add", "dev", name, "mode", "tun", "user", account)
-    ip("link", "set", name, "up")
+    attach_translator(item, uid)
     for route in item["routes"]:
         ip("route", "add", route, "dev", name)
     for local in item["addresses"]:
