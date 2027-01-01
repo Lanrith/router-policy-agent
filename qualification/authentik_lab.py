@@ -11,10 +11,18 @@ import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from provider_changes import CHANGES, MONITOR, VIEW, policy
-from provider_driver import add_router_options, fixtures, routed
-from providers import ROOT, certificates, verify
-from rootless import Rootless
+from containers import Rootless
+from provider_driver import (
+    CHANGES,
+    MONITOR,
+    VIEW,
+    add_router_options,
+    fixtures,
+    policy,
+    routed,
+)
+from suites.directory import ROOT, certificates
+from suites.network import require as verify
 
 # Pin Linux amd64 manifests, including the ephemeral database. Only the
 # explicit prepare step is allowed to retrieve images from a registry.

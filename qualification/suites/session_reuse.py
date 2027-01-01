@@ -10,10 +10,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
 
-from qualification import kernel as k
-from qualification import owner_tunnel as tun
-from qualification import service
-from qualification.network import ask, ip, mac, require, run, topology
+from . import kernel as k
+from . import service
+from . import translation as tun
+from .network import ask, ip, mac, measurement, require, run, topology
 
 ROOT = Path("/work/reuse")
 M = 3
@@ -152,18 +152,13 @@ class Traffic:
             require(min(legs[4:]) > 0, "missing policy leg")
         else:
             require(not any(legs[4:]), "retired traffic crossed a translation leg")
-        print(
-            json.dumps(
-                {
-                    "test": "T04",
-                    "stage": stage,
-                    "static_legs": legs[:4],
-                    "policy_legs": legs[4:],
-                    "existing": existing,
-                    "fresh": fresh,
-                }
-            ),
-            flush=True,
+        measurement(
+            test="T04",
+            stage=stage,
+            static_legs=legs[:4],
+            policy_legs=legs[4:],
+            existing=existing,
+            fresh=fresh,
         )
 
     def busy(self, ready, end):
@@ -319,18 +314,13 @@ class Trial:
             all(not any(v) for t, _, v in samples if t >= rejected[0]),
             "retired session returned",
         )
-        print(
-            json.dumps(
-                {
-                    "test": "T04",
-                    "step": "reuse",
-                    "samples": len(samples),
-                    "withdrawal_bound_ns": rejected[0] - start,
-                    "static_rounds": self.traffic.rounds - initial,
-                    "post_cutoff_samples": after,
-                }
-            ),
-            flush=True,
+        measurement(
+            test="T04",
+            step="reuse",
+            samples=len(samples),
+            withdrawal_bound_ns=rejected[0] - start,
+            static_rounds=self.traffic.rounds - initial,
+            post_cutoff_samples=after,
         )
 
     def run(self):

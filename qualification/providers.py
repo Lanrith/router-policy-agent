@@ -1,291 +1,39 @@
-"""Local T03 provider fixtures. All base DNs, passwords and CAs are disposable."""
+"""Prepare OpenLDAP and Samba AD directories in an offline namespace."""
 
 import argparse
 import hashlib
 import json
+import logging
 import os
 import secrets
 import socket
 import subprocess
-import time
-from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
-READER = ROOT / "target/release/router-policy-reader"
-DOMAIN = "dc=example,dc=test"
-MANAGER = "cn=fixture," + DOMAIN
-USER = "cn=reader," + DOMAIN
-HOST = "directory0.example.test"
-RULE = {
-    "schema_version": 3,
-    "rules": [
-        {
-            "id": "monitor",
-            "direction": "from_device",
-            "peer": {"network": "lan1"},
-            "protocol": "udp",
-            "ports": [9000],
-            "reason": "synthetic monitoring",
-        }
-    ],
-}
-
-
-def run(*args, **kwargs):
-    return subprocess.run(
-        args, check=True, text=True, stdout=subprocess.PIPE, **kwargs
-    ).stdout
-
-
-def verify(condition, reason):
-    if not condition:
-        raise AssertionError(reason)
-
-
-def certificates(path, hostname=HOST):
-    opts = {"cwd": path, "stderr": subprocess.DEVNULL}
-    run(
-        "openssl",
-        "req",
-        "-new",
-        "-x509",
-        "-nodes",
-        "-newkey",
-        "rsa:2048",
-        "-days",
-        "2",
-        "-addext",
-        "basicConstraints=critical,CA:true",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-        "-addext",
-        "subjectKeyIdentifier=hash",
-        "-subj",
-        "/CN=policy-lab",
-        "-keyout",
-        "ca.key",
-        "-out",
-        "ca.pem",
-        **opts,
-    )
-    run(
-        "openssl",
-        "req",
-        "-new",
-        "-nodes",
-        "-newkey",
-        "rsa:2048",
-        "-subj",
-        f"/CN={hostname}",
-        "-keyout",
-        "server.key",
-        "-out",
-        "server.csr",
-        **opts,
-    )
-    (path / "certificate.conf").write_text(
-        "subjectAltName=DNS:"
-        + hostname
-        + ",IP:127.0.0.1"
-        + "\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature,keyEncipherment\nauthorityKeyIdentifier=keyid:always\nsubjectKeyIdentifier=hash\n"
-    )
-    run(
-        "openssl",
-        "x509",
-        "-req",
-        "-in",
-        "server.csr",
-        "-CA",
-        "ca.pem",
-        "-CAkey",
-        "ca.key",
-        "-days",
-        "1",
-        "-CAcreateserial",
-        "-out",
-        "server.pem",
-        "-extfile",
-        "certificate.conf",
-        **opts,
-    )
-
-
-def secret(path):
-    value = secrets.token_hex(24)
-    path.write_text(value)
-    path.chmod(0o600)
-    return value
-
-
-def wait_for(process, port):
-    limit = time.monotonic() + 18
-    while process.poll() is None and time.monotonic() < limit:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError("Directory fixture failed to start")
-
-
-def mapping():
-    config = json.loads((ROOT / "examples/ldap/authentik.json").read_text())
-    config.update(
-        bind_dn=USER, transport="ldaps", endpoint="127.0.0.1:1636", replica_lag_ms=0
-    )
-    config["mapping"].update(
-        id="entryUUID",
-        enrollment={"name": "employeeType", "value": "mab"},
-        key="telephoneNumber",
-        mac="telephoneNumber",
-        active="description",
-        policy="description",
-    )
-    config["mapping"]["devices"]["class"] = "inetOrgPerson"
-    config["mapping"]["groups"]["class"] = "groupOfNames"
-    config["mapping"].pop("backlinks")
-    return config
-
-
-def check(path, config, expected, ca="ca.pem", *, details=False, reader=None):
-    settings = path / "reader.json"
-    settings.write_text(json.dumps(config))
-    result = subprocess.run(
-        [
-            reader or READER,
-            "check",
-            settings,
-            "--ca",
-            path / ca,
-            "--password-file",
-            path / "bind",
-        ],
-        check=False,
-        capture_output=True,
-        timeout=20,
-        text=True,
-    )
-    for marker in [
-        (path / "bind").read_text(),
-        "cn=reader",
-        "02:00:00",
-        "synthetic monitoring",
-    ]:
-        verify(
-            marker not in result.stdout + result.stderr,
-            "Private directory data in output",
-        )
-    if expected is None:
-        verify(
-            result.returncode != 0 and not result.stdout,
-            "Incomplete or untrusted read accepted",
-        )
-        return json.loads(result.stderr)["reason"]
-    verify(result.returncode == 0, ("Reader check failed", result.stderr[:120]))
-    data = json.loads(result.stdout)
-    verify(
-        data.get("complete")
-        and tuple(data[k] for k in ("devices", "groups", "invalid_groups")) == expected,
-        ("Unexpected snapshot summary", data),
-    )
-    return data if details else data["authority"]
-
-
-def ldap(path, operation, text):
-    env = {
-        **os.environ,
-        "LDAPTLS_CACERT": str(path / "ca.pem"),
-        "LDAPTLS_REQCERT": "demand",
-    }
-    # Management uses only the private local UNIX socket.
-    uri = "ldapi://" + str(path / "ldap.sock").replace("/", "%2F")
-    return run(
-        operation,
-        "-x",
-        "-H",
-        uri,
-        "-D",
-        MANAGER,
-        "-y",
-        path / "admin",
-        input=text,
-        env=env,
-    )
-
-
-def tree(password):
-    entries = [
-        f"dn: {DOMAIN}\nobjectClass: domain\ndc: example",
-        f"dn: {USER}\nobjectClass: simpleSecurityObject\nobjectClass: organizationalRole\ncn: reader\nuserPassword: {password}",
-    ]
-    for group in ["users", "groups"]:
-        entries.append(
-            f"dn: ou={group},{DOMAIN}\nobjectClass: organizationalUnit\nou: {group}"
-        )
-    for number in range(2, 5):
-        entries.append(f"""dn: uid=device{number},ou=users,{DOMAIN}
-objectClass: inetOrgPerson
-cn: device{number}
-sn: camera
-uid: device{number}
-description: TRUE
-employeeType: mab
-telephoneNumber: 02:00:00:00:00:{number:02x}""")
-        entries.append(f"""dn: cn=g{number},ou=groups,{DOMAIN}
-objectClass: groupOfNames
-cn: g{number}
-member: uid=device{number},ou=users,{DOMAIN}
-description: {json.dumps(RULE, separators=(",", ":"))}""")
-    return "\n\n".join(entries) + "\n"
-
-
-@contextmanager
-def openldap(path, runtime=None):
-    certificates(path)
-    password = secret(path / "bind")
-    admin = secret(path / "admin")
-    schema = runtime / "schema" if runtime else Path("/etc/openldap/schema")
-    module = ""
-    if runtime and (runtime / "lib/back_mdb.so").exists():
-        module = f"moduleload {runtime}/lib/back_mdb.so\n"
-    if not schema.is_dir():
-        schema = Path("/etc/ldap/schema")
-    conf = path / "slapd.conf"
-    conf.write_text(f'''include {schema}/core.schema
-include {schema}/cosine.schema
-include {schema}/inetorgperson.schema
-pidfile {path}/slapd.pid
-argsfile {path}/slapd.args
-TLSCACertificateFile {path}/ca.pem
-TLSCertificateFile {path}/server.pem
-TLSCertificateKeyFile {path}/server.key
-{module}database mdb
-maxsize 16777216
-directory {path}
-suffix "{DOMAIN}"
-rootdn "{MANAGER}"
-rootpw {admin}
-access to attrs=userPassword by self write by anonymous auth by * none
-access to * by dn.exact="{USER}" read by * none
-''')
-    conf.chmod(0o600)
-    listen = "ldap://127.0.0.1:1389 ldaps://127.0.0.1:1636 ldapi://" + str(
-        path / "ldap.sock"
-    ).replace("/", "%2F")
-    with (path / "slapd.log").open("w") as log:
-        service = subprocess.Popen(
-            ["slapd", "-f", conf, "-h", listen, "-d", "0"], stderr=log, stdout=log
-        )
-        try:
-            wait_for(service, 1636)
-            ldap(path, "ldapadd", tree(password))
-            yield mapping()
-        finally:
-            service.terminate()
-            service.wait(timeout=10)
+from provider_driver import (
+    CHANGES,
+    MONITOR,
+    VIEW,
+    add_router_options,
+    fixtures,
+    isolate,
+    policy,
+    routed,
+)
+from suites.directory import (
+    DOMAIN,
+    ROOT,
+    USER,
+    certificates,
+    check,
+    ldap,
+    openldap,
+    secret,
+    wait_for,
+)
+from suites.network import require as verify
 
 
 def openldap_suite(path, reader):
@@ -370,8 +118,6 @@ def openldap_suite(path, reader):
 
 
 def main():
-    from provider_driver import add_router_options, isolate
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=["openldap", "samba"])
     add_router_options(parser)
@@ -395,9 +141,312 @@ def main():
         if args.suite == "openldap":
             openldap_suite(Path(tmp), args.binaries / "router-policy-reader")
         else:
-            from samba_lab import run_samba
-
             run_samba(Path(tmp), args)
+
+
+def enroll(db, name, index):
+    db.modify_ldif(f"""dn: CN={name},OU=Devices,{db.domain_dn()}
+changetype: modify
+add: employeeType
+employeeType: mab
+-
+add: telephoneNumber
+telephoneNumber: 02:00:00:00:00:0{index}
+""")
+
+
+def populate(db, password):
+    base = str(db.domain_dn())
+    for ou in ("Devices", "Policies"):
+        db.create_ou(f"OU={ou},{base}")
+    db.newuser("human", password(), userou="OU=Devices")
+    for name, index in [("device", 2), ("backup", 3)]:
+        db.newuser(name, password(), userou="OU=Devices")
+        enroll(db, name, index)
+    for name in ("cameras", "spare", "nested"):
+        db.newgroup(
+            name,
+            groupou="OU=Policies",
+            description=policy(MONITOR if name == "spare" else VIEW),
+        )
+    db.add_remove_group_members("cameras", ["device", "human"])
+    db.add_remove_group_members("nested", ["cameras"])
+    db.add_remove_group_members("spare", ["backup"])
+
+
+def edit(db, step):
+    # These lookups use sAMAccountName even after the RDN changes.
+    if step in ("add", "remove", "restore"):
+        db.add_remove_group_members(
+            "cameras", ["device"], add_members_operation=step != "remove"
+        )
+    elif step == "rename":
+        base = str(db.domain_dn())
+        db.transaction_start()
+        try:
+            for name, ou in [("device", "Devices"), ("cameras", "Policies")]:
+                db.rename(
+                    f"CN={name},OU={ou},{base}", f"CN=renamed-{name},OU={ou},{base}"
+                )
+        except Exception:
+            db.transaction_cancel()
+            raise
+        db.transaction_commit()
+    elif step in ("disable", "enable"):
+        update = db.disable_account if step == "disable" else db.enable_account
+        update("(sAMAccountName=device)")
+    elif step in CHANGES:
+        document = CHANGES[step]
+        action = (
+            "delete: description"
+            if document is None
+            else f"replace: description\ndescription: {document}"
+        )
+        db.modify_ldif(
+            f"dn: CN=renamed-cameras,OU=Policies,{db.domain_dn()}\nchangetype: modify\n{action}\n"
+        )
+    elif step == "duplicate":
+        enroll(db, "human", 2)
+    elif step == "unique":
+        db.modify_ldif(
+            f"dn: CN=human,OU=Devices,{db.domain_dn()}\nchangetype: modify\ndelete: employeeType\n-\ndelete: telephoneNumber\n"
+        )
+    elif step == "recreate_user":
+        db.deleteuser("device")
+        db.newuser("device", "LaB-0!" + secrets.token_hex(24), userou="OU=Devices")
+        enroll(db, "device", 2)
+        db.rename(
+            f"CN=device,OU=Devices,{db.domain_dn()}",
+            f"CN=renamed-device,OU=Devices,{db.domain_dn()}",
+        )
+    elif step == "delete":
+        db.deletegroup("cameras")
+    elif step == "recreate_group":
+        db.newgroup("cameras", groupou="OU=Policies", description=policy(VIEW))
+        db.rename(
+            f"CN=cameras,OU=Policies,{db.domain_dn()}",
+            f"CN=renamed-cameras,OU=Policies,{db.domain_dn()}",
+        )
+    elif step == "empty_scope":
+        for group in ("nested", "spare", "cameras"):
+            db.deletegroup(group)
+    else:
+        raise ValueError("Unknown fixture action")
+
+
+def repeated_cookie(path, config, reader):
+    # Samba 4.25 holds a cursor server-side and reissues the same nonempty
+    # cookie on long searches. The spec requires refusing that profile.
+    probe = subprocess.run(
+        [
+            "ldapsearch",
+            "-H",
+            "ldaps://127.0.0.1:636",
+            "-x",
+            "-D",
+            config["bind_dn"],
+            "-y",
+            path / "bind",
+            "-E",
+            "!pr=1/noprompt",
+            "-b",
+            config["mapping"]["groups"]["dn"],
+            "(objectClass=group)",
+            "objectGUID",
+        ],
+        env=os.environ
+        | {"LDAPTLS_REQCERT": "demand", "LDAPTLS_CACERT": str(path / "ca.pem")},
+        capture_output=True,
+        timeout=5,
+        text=True,
+        check=True,
+    )
+    cookies = [
+        row.partition("cookie=")[-1]
+        for row in probe.stdout.splitlines()
+        if "cookie=" in row and not row.endswith("cookie=")
+    ]
+    verify(
+        len(cookies) >= 2 and probe.stdout.count("objectGUID::") == 3,
+        "Independent LDAP continuation probe",
+    )
+    if len(set(cookies)) < len(cookies):
+        reason = check(path, config | {"page_size": 1}, None, reader=reader)
+        verify(reason == "directory_incomplete", "Repeated cookie accepted")
+        print(
+            json.dumps({"page_size": 1, "rejected": reason, "repeated_cookie": True}),
+            flush=True,
+        )
+    else:
+        check(path, config | {"page_size": 1}, (2, 3, 0), reader=reader)
+
+
+def verify_profile(path, config, reader):
+    digest = None
+    for transport, port in [("ldaps", 636), ("start_tls", 389)]:
+        cfg = {**config, "transport": transport, "endpoint": f"127.0.0.1:{port}"}
+        for page in (0, 2, 500):
+            data = check(
+                path, {**cfg, "page_size": page}, (2, 3, 0), reader=reader, details=True
+            )
+            verify(
+                data["active_devices"] == 2
+                and data["policy_groups"] == 3
+                and data["direct_policy_memberships"] == 2,
+                "Device enrollment or direct AD membership",
+            )
+            if digest is None:
+                digest = data["content_sha256"]
+            verify(
+                data["content_sha256"] == digest and data["revision"] > 0,
+                "AD paging changed the normalized records",
+            )
+            print(
+                json.dumps(
+                    {
+                        "transport": transport,
+                        "page_size": page,
+                        "directory_server": "samba_ad",
+                        "reader_profile": config["provider"],
+                        "complete": True,
+                    }
+                ),
+                flush=True,
+            )
+        check(
+            path, {**cfg, "server_name": "incorrect.example.test"}, None, reader=reader
+        )
+    return digest
+
+
+def verify_interoperability(path, config, reader):
+    # This exercises the Microsoft profile against a second implementation
+    # of the AD protocol. A Microsoft AD run remains a separate release gate.
+    example = json.loads((ROOT / "examples/ldap/microsoft_ad.json").read_text())
+    for name in ("id", "active", "members", "backlinks"):
+        verify(
+            example["mapping"][name] == config["mapping"][name], "AD schema mismatch"
+        )
+    profile = config | {"issuer": example["issuer"], "provider": example["provider"]}
+    expected = verify_profile(path, config, reader)
+    observed = verify_profile(path, profile, reader)
+    verify(observed == expected, "AD profiles disagree about direct membership")
+    print(
+        json.dumps(
+            {
+                "test": "T03",
+                "directory_server": "samba_ad",
+                "reader_profile": "microsoft_ad",
+                "interoperability_only": True,
+                "microsoft_ad_tested": False,
+            }
+        ),
+        flush=True,
+    )
+
+
+def run_samba(path, options):
+    from samba.auth import system_session
+    from samba.provision import provision
+
+    if options.base:
+        fixtures(path, options)
+    binary = options.binaries / "router-policy-reader"
+    hostname = "dc.example.test"
+    certificates(path, hostname)
+
+    def password():
+        return "LaB-0!" + secrets.token_hex(24)
+
+    reader = password()
+    (path / "bind").write_text(reader)
+    (path / "bind").chmod(0o600)
+    target = path / "dc"
+    result = provision(
+        logging.getLogger("lab"),
+        system_session(),
+        targetdir=str(target),
+        realm="EXAMPLE.TEST",
+        hostname="dc",
+        hostip="127.0.0.1",
+        domain="EXAMPLE",
+        adminpass=password(),
+        serverrole="active directory domain controller",
+        dns_backend="NONE",
+        use_rfc2307=True,
+    )
+    conf = target / "etc/smb.conf"
+    conf.write_text(
+        conf.read_text().replace(
+            "[global]",
+            f"""[global]
+    interfaces = lo
+    bind interfaces only = yes
+    server services = ldap
+    log file = {path}/server.log
+    pid directory = {path}
+    tls enabled = yes
+    tls cafile = {path}/ca.pem
+    tls keyfile = {path}/server.key
+    tls certfile = {path}/server.pem
+""",
+        )
+    )
+    db = result.samdb
+    populate(db, password)
+    db.newuser("policy-reader", reader)
+    config = json.loads((ROOT / "examples/ldap/samba_ad.json").read_text())
+    config.update(
+        server_name=hostname,
+        endpoint="127.0.0.1:636",
+        replica_lag_ms=0,
+        page_size=2,
+        timeout_ms=4800,
+    )
+    with (path / "server-output").open("w") as output:
+        daemon = subprocess.Popen(
+            ["samba", "-i", "-M", "single", "-s", conf],
+            stdin=subprocess.PIPE,
+            stdout=output,
+            stderr=output,
+        )
+        try:
+            wait_for(daemon, 636)
+            import socket
+            import ssl
+
+            context = ssl.create_default_context(cafile=str(path / "ca.pem"))
+            with (
+                socket.create_connection(("127.0.0.1", 636), timeout=4) as conn,
+                context.wrap_socket(conn, server_hostname=hostname) as peer,
+            ):
+                print("Samba test TLS", peer.version())
+            repeated_cookie(path, config, binary)
+            verify_interoperability(path, config, binary)
+            new = password()
+            (path / "bind").write_text(new)
+            verify(
+                check(path, config, None, reader=binary) == "directory_bind",
+                "Uninstalled credential accepted",
+            )
+            db.setpassword("(sAMAccountName=policy-reader)", new)
+            check(path, config, (2, 3, 0), reader=binary)
+            print("T03 Samba AD checks passed", flush=True)
+            if options.base:
+                edit(db, "remove")
+                routed(path, options, lambda step: edit(db, step))
+            print(
+                json.dumps(
+                    {
+                        "result": "pass",
+                        "provider": "samba_ad",
+                        "production_approved": False,
+                    }
+                )
+            )
+        finally:
+            daemon.terminate()
+            daemon.wait(timeout=10)
 
 
 if __name__ == "__main__":

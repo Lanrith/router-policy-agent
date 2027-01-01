@@ -13,9 +13,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Lock
 
-from qualification import kernel as k
-from qualification import roles
-from qualification.network import endpoint, mac, probe, require, run, topology
+from . import kernel as k
+from . import roles
+from .network import endpoint, mac, probe, require, run, topology
 
 DIRECTORY = "/run/router-policy-reconcile/directory.sock"
 STATUS = "/run/router-policy-reconcile/status.sock"
@@ -226,6 +226,16 @@ def begin(emit, sequence, *, nonce=ID[16:]):
 
 def health():
     return k.request(STATUS, {"query": "health"}, 0)
+
+
+def verified(count, timeout=6):
+    return wait_for(
+        lambda status: (
+            status.get("reason") == "verified"
+            and status["report"]["contributions"] == count
+        ),
+        timeout,
+    )
 
 
 def wait_for(target, timeout=6, *, draining=False):
@@ -441,7 +451,7 @@ def verify_ledger(peers, retired):
 
 
 def paused_writer(writer):
-    from qualification.faults import frozen
+    from .faults import frozen
 
     with frozen(writer):
         start = time.monotonic()
@@ -480,7 +490,7 @@ def interrupted_directory(peers):
     require(report["installation"] != "verified", "stale directory verified")
     require(report["collection_age_ms"] < 1500, "collection unexpectedly stalled")
     directory()
-    wait_for(lambda h: h["reason"] == "verified" and h["report"]["contributions"] == 2)
+    verified(2)
     probe(peers, 0, 4, 9000, True)
     print("T05 stalled directory delivery could not renew a stale grant", flush=True)
 
@@ -594,19 +604,11 @@ def main():
             workers() as collector,
         ):
             directory()
-            wait_for(
-                lambda s: (
-                    s.get("reason") == "verified" and s["report"]["contributions"] == 0
-                )
-            )
+            verified(0)
             probe(peers, 0, 4, 9000, False)
             paused_writer(writer)
             begin(emit, 1)
-            wait_for(
-                lambda s: (
-                    s.get("reason") == "verified" and s["report"]["contributions"] == 2
-                )
-            )
+            verified(2)
             verify_ledger(peers, False)
             check_status()
             require(comparison() == expected, "shadow/enforce disagreement")
@@ -643,18 +645,10 @@ def main():
                 raise AssertionError("unauthorized continuity request")
             probe(peers, 0, 4, 9000, True)
             directory(False)
-            wait_for(
-                lambda s: (
-                    s.get("reason") == "verified" and s["report"]["contributions"] == 0
-                )
-            )
+            verified(0)
             verify_ledger(peers, True)
             directory()
-            wait_for(
-                lambda s: (
-                    s.get("reason") == "verified" and s["report"]["contributions"] == 2
-                )
-            )
+            verified(2)
             probe(peers, 0, 4, 9000, True)
             interrupted_directory(peers)
             overload(peers)
@@ -665,12 +659,7 @@ def main():
                 k.request(fence, proof, k.USERS["helper"]) == {"superseded": {}},
                 "unseen stop crossed fence",
             )
-            wait_for(
-                lambda s: (
-                    s.get("reason") == "verified" and s["report"]["contributions"] == 0
-                ),
-                2,
-            )
+            verified(0, timeout=2)
             elapsed = time.monotonic() - t0
             blocked.close()
             require(elapsed < 2, ("stop propagation", elapsed))

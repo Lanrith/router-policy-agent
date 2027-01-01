@@ -27,7 +27,11 @@ def summary(error):
     if error.__traceback__ is not None:
         for frame, line in traceback.walk_tb(error.__traceback__):
             path = Path(frame.f_code.co_filename)
-            if path.parent == HERE and path.suffix == ".py" and path.is_file():
+            if (
+                path.parent in (HERE, HERE / "suites")
+                and path.suffix == ".py"
+                and path.is_file()
+            ):
                 locations.append([path.stem, line])
     return {"failure": category, "locations": locations[-8:]}
 

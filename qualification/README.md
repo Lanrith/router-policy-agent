@@ -31,12 +31,16 @@ production interface or run traffic tests on a working router.
 | Area | Entry points | Purpose |
 | --- | --- | --- |
 | Guest lifecycle | [vm.py](vm.py), [guest.py](guest.py), [fixtures.py](fixtures.py) | Build the boot archive, start QEMU without an external network and collect results |
-| Independent decisions | [oracle.py](oracle.py), [differential.py](differential.py), [endpoint_union.py](endpoint_union.py) | Compute expected delivery from fixture inputs and check both endpoint contributions on fresh and existing connections |
-| Forwarding | [network.py](network.py), [kernel.py](kernel.py), [translation.py](translation.py), [owner_tunnel.py](owner_tunnel.py) | Route packets over private links, including translated paths, using independent positive controls |
-| Directory and admission | [providers.py](providers.py), [radius_matrix.py](radius_matrix.py), [access.py](access.py) | Run directory and RADIUS fixtures, change membership or placement and check ordinary access |
-| Timing and recovery | [expiry.py](expiry.py), [faults.py](faults.py), [session_reuse.py](session_reuse.py), [rollback.py](rollback.py) | Measure withdrawal, stale-session retirement and recovery across cold boots |
-| Packaging and services | [package_lifecycle.py](package_lifecycle.py), [installed.py](installed.py), [service.py](service.py) | Inspect package installation, generated systemd units, service boundaries and overload |
+| Independent decisions | [oracle.py](suites/oracle.py), [differential.py](suites/differential.py) | Compute expected delivery from fixture inputs and check both endpoint contributions on fresh and existing connections |
+| Forwarding | [network.py](suites/network.py), [kernel.py](suites/kernel.py), [translation.py](suites/translation.py) | Route packets over private links, including translated paths, using independent positive controls |
+| Directory and admission | [providers.py](providers.py), [access.py](suites/access.py) | Run directory and RADIUS fixtures, change membership or placement and check ordinary access |
+| Timing and recovery | [expiry.py](suites/expiry.py), [faults.py](suites/faults.py), [session_reuse.py](suites/session_reuse.py) | Measure withdrawal, stale-session retirement and recovery across cold boots |
+| Packaging and services | [containers.py](containers.py), [installed.py](suites/installed.py), [service.py](suites/service.py) | Inspect package installation, generated systemd units, service boundaries and overload |
 | Release evidence | [acceptance.py](acceptance.py), [performance.py](performance.py) | Verify [signed lab evidence](evidence.md) and recompute the performance gates offline |
+
+The [guest suites](suites/) run inside disposable systems. The top-level
+commands prepare them and validate their results. Only the guest suites and
+the diagnostic formatter are copied into the guest Python package.
 
 The files named `test_*.py` exercise the harness itself. The packet oracle
 uses neither implementation as a reference. A missing positive control or

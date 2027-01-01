@@ -2,10 +2,43 @@
 """PID 1 for a disposable offline VM."""
 
 import ctypes
+import importlib
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+# Keep receipt names independent of where related scenarios share setup.
+SUITES = {
+    "owner": ("installed", "owner"),
+    "kernel": ("kernel", "main"),
+    "differential": ("differential", "main"),
+    "retirement": ("protocols", "retirement"),
+    "protocols": ("protocols", "main"),
+    "service": ("service", "main"),
+    "installed": ("installed", "main"),
+    "rollback": ("faults", "rollback"),
+    "directory": ("directory", "main"),
+    "radius": ("radius", "main"),
+    "radius_matrix": ("access", "radius_matrix"),
+    "access": ("access", "main"),
+    "translation": ("translation", "main"),
+    "tunnel": ("translation", "tunnel"),
+    "owner_tunnel": ("translation", "owner_tunnel"),
+    "session_reuse": ("session_reuse", "main"),
+    "faults": ("faults", "main"),
+}
+
+
+def guest_modules():
+    """Files shared by the offline VM and the provider test root."""
+    root = Path(__file__).resolve().parent
+    return [root / "diagnostics.py", *sorted((root / "suites").glob("*.py"))]
+
+
+def scenario(suite):
+    module, entry = SUITES[suite]
+    return getattr(importlib.import_module(f"qualification.suites.{module}"), entry)
 
 
 def run(*args):
@@ -35,12 +68,10 @@ def start():
     suite = Path("/suite").read_text()
     sys.path.insert(0, "/")
     if suite != "selfcheck":
-        import importlib
-
         from qualification.diagnostics import watch_threads
 
         with watch_threads():
-            result = importlib.import_module("qualification." + suite).main()
+            result = scenario(suite)()
         if suite == "rollback":
             suite += "/" + result
     print("POLICY_VM_PASS " + suite, flush=True)

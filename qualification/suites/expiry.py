@@ -1,13 +1,13 @@
-"""Observe evidence cutoffs while the independent guard and controls stay live."""
+"""Observe timers and continuous traffic during repeated kernel publications."""
 
 import ctypes
-import json
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from qualification import kernel as k
-from qualification.network import ask, require
+from . import kernel as k
+from .network import ask, measurement, require
 
 MARGIN_MS = 50
 PORTS = ((4, 9011), (6, 9000))
@@ -102,19 +102,14 @@ def inspect(cutoff):
             )
             if side == "to6":
                 require(start + values[-1] > cutoff + 5_000, "premature sibling expiry")
-            print(
-                json.dumps(
-                    {
-                        "test": "T05",
-                        "step": "timer",
-                        "side": side,
-                        "role": role,
-                        "read_ms": finish - start,
-                        "earliest_ms_before": cutoff - (start + values[0]),
-                        "latest_ms_before": cutoff - (finish + values[0]),
-                    }
-                ),
-                flush=True,
+            measurement(
+                test="T05",
+                step="timer",
+                side=side,
+                role=role,
+                read_ms=finish - start,
+                earliest_ms_before=cutoff - (start + values[0]),
+                latest_ms_before=cutoff - (finish + values[0]),
             )
             require(
                 cutoff - 3 * MARGIN_MS <= start + values[0]
@@ -216,17 +211,58 @@ def exercise(peers, first, withdrawal_ms):
                 len(survivors) == int(side == "to6"),
                 "expired entry survived or sibling removed",
             )
-    print(
-        json.dumps(
-            {
-                "test": "T05",
-                "step": "busy_expiry",
-                "withdrawal_ms": withdrawal_ms,
-                "tcp_last_before_ms": cutoff - last[9011],
-                "udp_last_before_ms": cutoff - last[9000],
-                "controls": controls,
-                "updates": updates,
-            }
-        ),
-        flush=True,
+    measurement(
+        test="T05",
+        step="busy_expiry",
+        withdrawal_ms=withdrawal_ms,
+        tcp_last_before_ms=cutoff - last[9011],
+        udp_last_before_ms=cutoff - last[9000],
+        controls=controls,
+        updates=updates,
+    )
+
+
+def watch(peers, ready, stop):
+    count = 0
+    longest = 0
+    while not stop.is_set():
+        start = time.monotonic_ns()
+        token, replies = ask(peers[1], "probe", 4, 9000, 0.18, 45678)
+        delivered = ask(peers[0], "delivery", token)
+        end = time.monotonic_ns()
+        longest = max(longest, end - start)
+        require(
+            set(delivered) == set(replies) == {9000, 9001},
+            ("independent service", token, delivered, replies, start, end),
+        )
+        count += 1
+        ready.set()
+    return count, longest
+
+
+def check_continuity(peers, updates, first=1):
+    ready = threading.Event()
+    stop = threading.Event()
+    stable_service = {"udp": [{"from": 9000, "to": 9000}]}
+    k.publish(first, [k.grant(1, service=stable_service)])
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        sending = workers.submit(watch, peers, ready, stop)
+        try:
+            require(ready.wait(timeout=2), "initial dynamic and static probes")
+            for number in range(first + 1, first + updates + 1):
+                unrelated = [k.grant(0, 6), k.grant(0, 4)] if number % 2 else []
+                k.publish(number, [k.grant(1, service=stable_service), *unrelated])
+                if sending.done():
+                    break
+        finally:
+            stop.set()
+        count, longest = sending.result(timeout=2)
+    require(count >= updates, ("too few concurrent probes", count))
+    measurement(
+        test="T05",
+        step="bank_continuity",
+        updates=updates,
+        controls=count,
+        allowed=count,
+        max_probe_ns=longest,
     )

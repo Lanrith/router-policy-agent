@@ -19,27 +19,15 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
+if __package__:
+    from .guest import SUITES as GUEST_SUITES
+    from .guest import guest_modules
+else:
+    from guest import SUITES as GUEST_SUITES
+    from guest import guest_modules
+
 ROOT = Path(__file__).resolve().parents[1]
-SUITES = (
-    "selfcheck",
-    "owner",
-    "radius",
-    "radius_matrix",
-    "access",
-    "directory",
-    "kernel",
-    "differential",
-    "retirement",
-    "protocols",
-    "service",
-    "installed",
-    "rollback",
-    "translation",
-    "tunnel",
-    "owner_tunnel",
-    "session_reuse",
-    "faults",
-)
+SUITES = ("selfcheck", *GUEST_SUITES)
 TOOLS = {
     "python3",
     "python3.13",
@@ -285,14 +273,12 @@ def overlay(args):
         "init": (stat.S_IFREG | 0o755, (ROOT / "qualification/guest.py").read_bytes()),
         "suite": (stat.S_IFREG | 0o644, args.suite.encode()),
     }
-    for path in sorted((ROOT / "qualification").rglob("*.py")):
+    for path in guest_modules():
         files[str(path.relative_to(ROOT))] = (stat.S_IFREG | 0o644, path.read_bytes())
     if args.suite in ("directory", "radius_matrix"):
-        from ldap_guest import stage
-
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            stage(root)
+            stage_ldap(root)
             for path in sorted(root.rglob("*")):
                 if path.is_file():
                     files["work/openldap/" + str(path.relative_to(root))] = (
@@ -504,6 +490,92 @@ def main():
     parser.add_argument("--fixtures", type=Path)
     parser.add_argument("--binaries", type=Path)
     execute(parser.parse_args())
+
+
+GUEST = "/work/openldap"
+
+
+def trusted(path):
+    path = path.resolve(strict=True)
+    info = path.stat()
+    if (
+        not (path.is_relative_to("/usr") or path.is_relative_to("/etc"))
+        or info.st_uid
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_mode & 0o022
+    ):
+        raise ValueError("Expected a system-owned OpenLDAP installation")
+    return path
+
+
+def dependencies(binary):
+    result = subprocess.check_output(
+        ["/usr/bin/ldd", trusted(binary)],
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    )
+    for row in result.splitlines():
+        if "not found" in row:
+            raise ValueError("Incomplete LDAP tool dependencies")
+        for token in row.split():
+            if token.startswith("/"):
+                yield Path(token)
+
+
+def stage_ldap(path):
+    """Stage only system-owned LDAP tools, libraries and public schema files."""
+    tools = path / "bin"
+    runtime = path / "lib"
+    for dest in (tools, runtime, path / "schema", path / "examples/ldap"):
+        dest.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(
+        ROOT / "examples/ldap/authentik.json", path / "examples/ldap/authentik.json"
+    )
+    schema = next(
+        p
+        for p in [Path("/etc/openldap/schema"), Path("/etc/ldap/schema")]
+        if p.is_dir()
+    )
+    for name in ("core.schema", "cosine.schema", "inetorgperson.schema"):
+        shutil.copyfile(trusted(schema / name), path / "schema" / name)
+    binaries = {}
+    for name in ("slapd", "ldapadd", "ldapmodify"):
+        location = next(
+            p / name
+            for p in [Path("/usr/bin"), Path("/usr/sbin")]
+            if (p / name).exists()
+        )
+        binaries[name] = trusted(location)
+        wrapper = tools / name
+        wrapper.write_text(
+            "#!/usr/bin/bash\n"
+            f"exec {GUEST}/lib/ld-linux-x86-64.so.2 --library-path {GUEST}/lib "
+            f'--argv0 {name} {GUEST}/lib/{name} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+    descriptions = subprocess.run(
+        [binaries["slapd"], "-VVV"], capture_output=True, text=True, check=True
+    )
+    if "mdb" not in (descriptions.stdout + descriptions.stderr).split():
+        binaries["back_mdb.so"] = trusted(Path("/usr/lib/ldap/back_mdb.so"))
+    for name, binary in binaries.items():
+        for output, source in [
+            (name, binary),
+            *((p.name, trusted(p)) for p in dependencies(binary)),
+        ]:
+            if source.stat().st_size > 64 * 1024 * 1024:
+                raise ValueError("Oversized LDAP runtime")
+            target = runtime / output
+            if not target.exists():
+                shutil.copyfile(source, target)
+                target.chmod(0o755)
+            elif source.read_bytes() != target.read_bytes():
+                raise ValueError("Conflicting runtime libraries")
+    if (
+        not (runtime / "ld-linux-x86-64.so.2").exists()
+        or os.uname().machine != "x86_64"
+    ):
+        raise ValueError("This test requires an amd64 GNU/Linux runtime")
 
 
 if __name__ == "__main__":

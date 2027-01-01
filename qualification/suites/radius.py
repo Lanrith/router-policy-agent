@@ -13,6 +13,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .network import measurement
+
 RADIUS = Path("/etc/freeradius/3.0")
 PROXY = Path("/run/proxy")
 UPSTREAM = Path("/run/upstream")
@@ -316,17 +318,12 @@ class Exchange:
         )
         require(len(reply) == int.from_bytes(reply[2:4], "big"), "bad reply length")
         channel.sendto(reply, client)
-        print(
-            json.dumps(
-                {
-                    "test": "T12",
-                    "request": self.kind,
-                    "reply_code": reply[0],
-                    "duration_ns": elapsed,
-                    "budget_s": self.budget,
-                }
-            ),
-            flush=True,
+        measurement(
+            test="T12",
+            request=self.kind,
+            reply_code=reply[0],
+            duration_ns=elapsed,
+            budget_s=self.budget,
         )
         if duplicate:
             before = (JOURNAL / "cache").read_bytes()

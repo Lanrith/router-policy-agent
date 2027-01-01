@@ -1,9 +1,11 @@
-"""Root-only guest harness. Each endpoint lives in a distinct private network."""
+"""Private synthetic peers, socket operations and ordinary service checks for the guest."""
 
 import json
 import os
+import secrets
 import selectors
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -26,6 +28,11 @@ class Deliveries:
 
     def lookup(self, token):
         return self.recent.get(token, [])
+
+
+def measurement(**fields):
+    """Emit a complete machine-readable observation before the next lab step."""
+    print(json.dumps(fields), flush=True)
 
 
 def require(ok, detail):
@@ -64,6 +71,18 @@ def endpoint(index, version):
 
 def mac(index):
     return "02:00:00:00:00:0" + str(index + 2)
+
+
+def vlan(peer, index, link, address):
+    """Attach both ends of the private trunk to the same tagged network."""
+    vid = str(link["vlan"])
+    tag = f"peer{index}.{vid}"
+    suffix = ("type", "vlan", "id", vid)
+    ip("link", "add", "link", link["parent"], "name", link["interface"], *suffix)
+    ip("link", "set", link["interface"], "up")
+    ask(peer, "ip", "link", "add", "link", f"peer{index}", "name", tag, *suffix)
+    ask(peer, "ip", "link", "set", tag, "address", address, "up")
+    return tag
 
 
 def family(version):
@@ -251,14 +270,12 @@ class Peer:
                 ).returncode
                 == 0
             )
-        elif name in ("dhcp", "services"):
-            import ordinary
-
-            result = getattr(ordinary, name)(*args)
+        elif name == "dhcp":
+            result = dhcp(*args)
+        elif name == "services":
+            result = services(*args)
         elif name == "transport":
-            from transports import exercise
-
-            result = exercise(self, *args)
+            result = transport(self, *args)
         elif name == "ip":
             result = ip(*args)
         else:
@@ -313,28 +330,23 @@ def probe(
             ((received_port if direction == "request" else port) in ports) == verdict,
             ("packet mismatch", origin, version, port, expected, direction, ports),
         )
-    print(
-        json.dumps(
-            {
-                "sequence": token,
-                "start_ns": stamp,
-                "finish_ns": time.monotonic_ns(),
-                "initiator": origin,
-                "source": address or endpoint(origin, version),
-                "source_port": source,
-                "target": target or endpoint(destination, version),
-                "expected_reply": expected_reply,
-                "family": version,
-                "port": port,
-                "expected": expected,
-                "service": received_port,
-                "destination": destination,
-                "delivered": received_port in delivered,
-                "replied": port in replies,
-                "control": True,
-            }
-        ),
-        flush=True,
+    measurement(
+        sequence=token,
+        start_ns=stamp,
+        finish_ns=time.monotonic_ns(),
+        initiator=origin,
+        source=address or endpoint(origin, version),
+        source_port=source,
+        target=target or endpoint(destination, version),
+        expected_reply=expected_reply,
+        family=version,
+        port=port,
+        expected=expected,
+        service=received_port,
+        destination=destination,
+        delivered=received_port in delivered,
+        replied=port in replies,
+        control=True,
     )
 
 
@@ -401,7 +413,7 @@ def topology(count=2):
                 )
         Path("/proc/sys/net/ipv4/ip_forward").write_text("1")
         Path("/proc/sys/net/ipv6/conf/all/forwarding").write_text("1")
-        from qualification import roles
+        from . import roles
 
         with roles.clients():
             yield peers
@@ -409,6 +421,258 @@ def topology(count=2):
         for peer in peers:
             peer.terminate()
             peer.wait(timeout=5)
+
+
+def options(message):
+    require(message[236:240] == b"\x63\x82\x53\x63", "DHCP cookie")
+    result = {}
+    offset = 240
+    while offset < len(message):
+        tag = message[offset]
+        offset += 1
+        if tag == 255:
+            return result
+        if tag:
+            length = message[offset]
+            offset += 1
+            require(tag not in result and offset + length <= len(message), "option")
+            result[tag] = message[offset : offset + length]
+            offset += length
+    raise ValueError("No end of options")
+
+
+def broadcast(sock, mac, message):
+    """The client has no IPv4 address on this VLAN until the ACK."""
+    udp = struct.pack("!HHHH", 68, 67, 8 + len(message), 0) + message
+    header = struct.pack(
+        "!BBH4xBBH4s4s", 0x45, 0, 20 + len(udp), 64, 17, 0, b"\0" * 4, b"\xff" * 4
+    )
+    checksum = sum(struct.unpack("!10H", header))
+    while checksum > 65535:
+        checksum = (checksum & 65535) + (checksum >> 16)
+    ip = header[:10] + struct.pack("!H", 65535 - checksum) + header[12:]
+    sock.send(b"\xff" * 6 + mac + b"\x08\x00" + ip + udp)
+
+
+def dhcp(interface, address):
+    """Broadcast DISCOVER/REQUEST, then renew with ciaddr and unicast."""
+    mac = bytes.fromhex(
+        json.loads(
+            subprocess.check_output(["ip", "-j", "link", "show", "dev", interface])
+        )[0]["address"].replace(":", "")
+    )
+    transaction = secrets.token_bytes(4)
+    gateway = "192.168.22.1" if interface == "peer0.22" else "192.168.10.1"
+    if address:
+        channel = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        channel.setsockopt(
+            socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0"
+        )
+        channel.bind((address, 68))
+    else:
+        channel = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+        channel.bind((interface, 0x0800))
+    with channel as sock:
+
+        def exchange(kind, want, extra=b""):
+            header = struct.pack(
+                "!4B4sHH4s12x16s192x",
+                1,
+                1,
+                6,
+                0,
+                transaction,
+                0,
+                0 if address else 0x8000,
+                socket.inet_aton(address or "0.0.0.0"),
+                mac,
+            )
+            payload = (
+                header
+                + b"\x63\x82\x53\x63\x35\x01"
+                + bytes([kind])
+                + b"\x3d\x07\x01"
+                + mac
+                + b"\x37\x04\x01\x03\x06\x2a"
+                + extra
+                + b"\xff"
+            )
+            payload = payload.ljust(300, b"\0")
+            if address:
+                sock.sendto(payload, (gateway, 67))
+            else:
+                broadcast(sock, mac, payload)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                sock.settimeout(max(0.01, deadline - time.monotonic()))
+                message, peer = sock.recvfrom(2048)
+                if not address:
+                    if (
+                        len(message) < 42
+                        or message[23] != 17
+                        or message[34:38] != b"\x00\x43\x00\x44"
+                    ):
+                        continue
+                    peer = (socket.inet_ntoa(message[26:30]), 67)
+                    message = message[42:]
+                if message[4:8] != transaction or message[28:34] != mac:
+                    continue
+                opts = options(message)
+                require(
+                    peer == (gateway, 67)
+                    and message[0] == 2
+                    and opts[53] == bytes([want])
+                    and opts[54] == socket.inet_aton(gateway),
+                    ("DHCP reply", kind, peer),
+                )
+                return message[16:20], opts
+            raise TimeoutError("DHCP response")
+
+        extra = b""
+        if not address:
+            offered, opts = exchange(1, 2)
+            extra = b"\x32\x04" + offered + b"\x36\x04" + opts[54]
+        lease, opts = exchange(3, 5, extra)
+        require(
+            lease == (socket.inet_aton(address) if address else offered),
+            "lease mismatch",
+        )
+        require(
+            int.from_bytes(opts[51]) > 60 and socket.inet_ntoa(opts[3]) == gateway,
+            "lease parameters",
+        )
+        return [socket.inet_ntoa(item) for item in (lease, opts[6], opts[42])]
+
+
+def query(source, server, port, packet):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind((source, 0))
+        sock.settimeout(2)
+        sock.connect((server, port))
+        sock.send(packet)
+        return sock.recv(2048)
+
+
+def services(lease):
+    source, dns, ntp = lease
+    nonce = secrets.token_bytes(2)
+    packet = (
+        nonce
+        + b"\x01\x00\x00\x01"
+        + b"\x00" * 6
+        + b"\x06router\x04test\x00\x00\x01\x00\x01"
+    )
+    answer = query(source, dns, 53, packet)
+    require(
+        answer[:2] == nonce
+        and answer[2] & 128
+        and answer[3] & 15 == 0
+        and answer[6:8] == b"\x00\x01"
+        and answer[-4:] == socket.inet_aton("192.168.22.1"),
+        "DNS answer",
+    )
+    nonce = secrets.token_bytes(8)
+    answer = query(source, ntp, 123, b"\x23" + b"\0" * 39 + nonce)
+    require(
+        len(answer) == 48
+        and answer[0] & 7 == 4
+        and 0 < answer[1] < 16
+        and answer[24:32] == nonce
+        and any(answer[40:48]),
+        "NTP response",
+    )
+    return True
+
+
+# Experimental IP protocol, no transport ports and no implied reverse exchange.
+PORTLESS = 253
+SCTP = 132
+
+
+def configure_transport(peer, version, local):
+    af = family(version)
+    listener = socket.socket(af, socket.SOCK_STREAM, SCTP)
+    listener.bind((local, 9200))
+    listener.listen(4)
+    peer.selector.register(listener, selectors.EVENT_READ, peer.accept)
+    raw = socket.socket(af, socket.SOCK_RAW, PORTLESS)
+    raw.bind((local, 0))
+
+    def receive(sock):
+        data, _ = sock.recvfrom(8192)
+        if version == 4:
+            data = data[(data[0] & 15) * 4 :]
+        peer.history.append((PORTLESS, data.decode()))
+
+    peer.selector.register(raw, selectors.EVENT_READ, receive)
+    peer.datagrams[version, PORTLESS] = raw
+
+
+def transport(peer, operation, version, local, remote, token, source=0):
+    af = family(version)
+    payload = token.encode()
+    if operation == "configure":
+        configure_transport(peer, version, local)
+        return True
+    if operation == "portless":
+        return peer.datagrams[version, PORTLESS].sendto(payload, (remote, 0)) == len(
+            payload
+        )
+    if operation == "reverse":
+        return peer.datagrams[version, 9000].sendto(payload, (remote, source)) == len(
+            payload
+        )
+    if operation == "receive":
+        client = peer.clients[version, 9000, source, remote, None]
+        client.settimeout(0.2)
+        try:
+            data, addr = client.recvfrom(8192)
+            return data == payload and addr[:2] == (remote, 9000)
+        except TimeoutError:
+            return False
+    if operation == "sctp":
+        with socket.socket(af, socket.SOCK_STREAM, SCTP) as client:
+            client.settimeout(0.3)
+            client.bind((local, source))
+            try:
+                client.connect((remote, 9200))
+                client.sendall(payload)
+                return client.recv(1024) == payload
+            except OSError:
+                return False
+    with socket.socket(af, socket.SOCK_DGRAM) as client:
+        client.settimeout(0.25)
+        client.bind((local, source))
+        if operation == "large":
+            # Ask the sender's own network stack to fragment this datagram.
+            level, option = (
+                (socket.IPPROTO_IP, 10) if version == 4 else (socket.IPPROTO_IPV6, 23)
+            )
+            client.setsockopt(level, option, 0)
+            payload = payload.ljust(4096, b"0")
+        elif operation == "extension":
+            client.setsockopt(
+                socket.IPPROTO_IPV6,
+                socket.IPV6_DSTOPTS,
+                bytes([17, 0, 1, 4, 0, 0, 0, 0]),
+            )
+        elif operation == "unreachable":
+            client.connect((remote, 9222))
+            client.send(payload)
+            try:
+                client.recv(128)
+            except ConnectionRefusedError:
+                return True
+            except TimeoutError:
+                return False
+            return False
+        else:
+            raise ValueError(operation)
+        client.sendto(payload, (remote, 9000))
+        try:
+            return client.recv(8192) == payload
+        except TimeoutError:
+            return False
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ VERSION ?= $(shell cat VERSION)
 WORK ?= target/qualification
 AUTHENTIK_CACHE ?= $(WORK)/authentik
 DEBIAN_CACHE ?= $(WORK)/debian
-SUITES ?= owner kernel differential retirement protocols service installed rollback directory radius radius_matrix access translation tunnel owner_tunnel session_reuse faults
+SUITES ?= $(shell python3 -c 'from qualification.guest import SUITES; print(*SUITES)')
 RPA_CASES ?= 65536
 
 .PHONY: build fmt check test lint security fuzz kernel integration capacity providers samba authentik-prepare authentik catalogue review-lab fixtures lifecycle-prepare lifecycle vm qualify qualify-providers package help
@@ -90,17 +90,17 @@ fixtures:
 
 ## lifecycle-prepare: Preload the paired Debian builder image in a private rootless cache
 lifecycle-prepare:
-	python3 qualification/package_lifecycle.py prepare --lanrith "$(LANRITH)" --cache "$(DEBIAN_CACHE)"
+	python3 qualification/containers.py prepare --lanrith "$(LANRITH)" --cache "$(DEBIAN_CACHE)"
 
 ## lifecycle: Install, reinstall and remove the exact packages without network or host mounts
 lifecycle:
 	@test -n "$(PACKAGES)"
-	@python3 qualification/package_lifecycle.py run --lanrith "$(LANRITH)" --cache "$(DEBIAN_CACHE)" --packages "$(PACKAGES)"
+	@python3 qualification/containers.py run --lanrith "$(LANRITH)" --cache "$(DEBIAN_CACHE)" --packages "$(PACKAGES)"
 
 ## vm: Run offline QEMU guests with a digest-pinned Debian base
 vm: build fixtures
 	@test -n "$(BASE)" && test -n "$(BASE_SHA256)"
-	@set -e; for suite in $(SUITES); do \
+	@set -e; test -n "$(SUITES)"; for suite in $(SUITES); do \
 		python3 qualification/vm.py --base "$(BASE)" --base-sha256 "$(BASE_SHA256)" \
 			--work "$(WORK)/$$suite" --suite "$$suite" --fixtures "$(WORK)/fixtures" \
 			--binaries target/release; \
