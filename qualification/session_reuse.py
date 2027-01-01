@@ -339,14 +339,24 @@ class Trial:
         with (
             k.daemon("helper", "serve", k.SOCK),
             k.daemon("reconcile", "reconcile", service.STATUS),
-            k.daemon("collector", "serve"),
+            ExitStack() as services,
         ):
-            time.sleep(1.04)
+            # The reconciler rejects samples taken before its own startup.
             self.refresh()
+            services.enter_context(k.daemon("collector", "serve"))
             submit()
             self.wait(0)
+            # NAS timestamps are whole seconds. A delay measured from
+            # process spawn can expire before the first accepted sample.
+            ready = k.now()["utc_ms"]
             self.traffic.check("empty", fresh=False)
+            until = time.monotonic() + 1.5
+            while k.now()["utc_ms"] // 1000 <= ready // 1000:
+                require(time.monotonic() < until, "test clock stalled")
+                self.refresh()
+                time.sleep(0.05)
             original = login(emit, "same-session", "3", self.traffic)
+            require(original["event_s"] * 1000 > ready, "pre-start observation")
             self.wait(1)
             require(all(self.traffic.attempt(H, OLD)), "open translated stream")
             self.traffic.check("before", fresh=True, existing=True)
