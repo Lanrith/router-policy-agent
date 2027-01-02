@@ -73,15 +73,23 @@ enum Command {
     },
 }
 
-async fn fetch(
-    config: &ldap::Config,
-    ca: &Path,
-    secret: &Path,
-    owner: Option<u32>,
-    utc_ms: u64,
-) -> Result<Snapshot> {
-    let anchors = files::read(ca, MAX_CONFIG, owner, false)?;
-    let mut data = Zeroizing::new(files::read(secret, 4097, owner, true)?);
+enum Credentials<'a> {
+    Service,
+    Check { ca: &'a Path, secret: &'a Path },
+}
+
+async fn fetch(config: &ldap::Config, source: Credentials<'_>, utc_ms: u64) -> Result<Snapshot> {
+    let (anchors, password) = match source {
+        Credentials::Service => (
+            files::credential(Path::new(CA), MAX_CONFIG)?,
+            files::credential(Path::new(PASSWORD), 4097)?,
+        ),
+        Credentials::Check { ca, secret } => (
+            files::read(ca, MAX_CONFIG, None, false)?,
+            files::read(secret, 4097, None, true)?,
+        ),
+    };
+    let mut data = Zeroizing::new(password);
     if data.last() == Some(&b'\n') {
         data.pop();
     }
@@ -107,14 +115,7 @@ async fn refresh(
     {
         return Err(Failure::Mismatch);
     }
-    let snapshot = fetch(
-        &config,
-        Path::new(CA),
-        Path::new(PASSWORD),
-        Some(rustix::process::geteuid().as_raw()),
-        anchor.utc_ms,
-    )
-    .await?;
+    let snapshot = fetch(&config, Credentials::Service, anchor.utc_ms).await?;
     // Capture completion before disk or IPC queuing. The original
     // collection time, less the qualified replica lag, still bounds L.
     let completed = clock::sample();
@@ -248,8 +249,15 @@ pub async fn start(options: Options) -> Result<()> {
         } => {
             let config: ldap::Config = read(&file, MAX_CONFIG, None, false)?;
             config.validate()?;
-            let snapshot =
-                fetch(&config, &ca, &password_file, None, clock::sample().utc_ms).await?;
+            let snapshot = fetch(
+                &config,
+                Credentials::Check {
+                    ca: &ca,
+                    secret: &password_file,
+                },
+                clock::sample().utc_ms,
+            )
+            .await?;
             let records = snapshot.records();
             let mut policies = 0;
             let mut invalid = 0;

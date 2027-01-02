@@ -60,6 +60,15 @@ def connect(peers):
 
 
 @contextmanager
+def observed_topology():
+    """Finish assigning the guest VLAN parents before the observer loads its manifest."""
+    with topology() as peers:
+        data = connect(peers)
+        with r.reply_observer():
+            yield peers, data
+
+
+@contextmanager
 def daemon(*args):
     logfile = Path("/run") / (Path(args[0]).name + ".test-log")
     with logfile.open("w") as stream:
@@ -426,8 +435,7 @@ def provision(site, config):
 def main():
     policy = r.prepare()
     install_runtime()
-    with topology() as peers, r.reply_observer():
-        config = connect(peers)
+    with observed_topology() as (peers, config):
         site = k.site()
         provision(site, config)
         run(r.MODULE, "bootstrap")
@@ -649,8 +657,7 @@ def radius_matrix():
     """Compare the same requests while stopped and enforcing."""
     policy = r.prepare(Path("/work/matrix"))
     install_runtime()
-    with directory.fixture() as (path, config), topology() as peers, r.reply_observer():
-        data = connect(peers)
+    with directory.fixture() as (path, config), observed_topology() as (peers, data):
         data["topology"]["ports"] = [
             {
                 "nas_id": scope["nas"],

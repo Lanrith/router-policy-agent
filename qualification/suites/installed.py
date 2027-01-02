@@ -141,6 +141,17 @@ def wait_path(path):
     raise AssertionError(("service startup", str(path)))
 
 
+def wait_status():
+    """Type=exec can return before the new process replaces a stale socket."""
+    for _ in range(75):
+        try:
+            service.health()
+            return
+        except (FileNotFoundError, ConnectionRefusedError):
+            time.sleep(0.08)
+    raise AssertionError("status socket did not become ready")
+
+
 def check_leases():
     # Exercise the same Kea socket, hardening, paged read and UID as the
     # appliance. A separate, synthetic pair of networks hosts this test.
@@ -276,10 +287,12 @@ def boot(peers):
     emit = service.evidence_source()
     k.initialize()
     ctl("start", "router-policy-start.target")
-    wait_path(service.STATUS)
+    wait_status()
     wait_path(k.SOCK)
     time.sleep(0.8)
     active("helper", "reconcile", "collector", "reader", "facts")
+    if Path("/usr/lib/systemd/system/router-policy-clock.service").is_file():
+        active("clock")
     print("readiness", service.health().get("reason"), flush=True)
     require(not service.health()["clock_trusted"], "invalid initial clock accepted")
     probe(peers, 0, 4, 9000, False)
@@ -314,6 +327,7 @@ def boot(peers):
         "router-policy-collector.service",
         "router-policy-helper.service",
     )
+    wait_status()
     service.wait_for(
         lambda status: (
             status["state"] == "disabled" and status["installation"] == "verified_empty"

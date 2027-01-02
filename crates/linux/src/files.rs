@@ -25,7 +25,34 @@ pub fn read(
     owner: Option<u32>,
     private: bool,
 ) -> Result<Vec<u8>, Error> {
-    read_with(path, limit, owner, private, |_| {})
+    read_with(path, limit, owner.map(Owner::Exact), private, |_| {})
+}
+
+/// Read a LoadCredential file in the service's private credentials directory.
+/// systemd normally adds a read ACL to a root-owned file. On filesystems
+/// without ACLs it can instead give the service ownership of a read-only file.
+pub fn credential(path: &Path, limit: usize) -> Result<Vec<u8>, Error> {
+    let reader = rustix::process::geteuid().as_raw();
+    read_with(path, limit, Some(Owner::Credential(reader)), true, |_| {})
+}
+
+#[derive(Clone, Copy)]
+enum Owner {
+    Exact(u32),
+    Credential(u32),
+}
+
+impl Owner {
+    fn accepts(self, uid: u32, gid: u32, mode: u32) -> bool {
+        match self {
+            Self::Exact(expected) => uid == expected,
+            Self::Credential(reader) => {
+                let permissions = mode & 0o7777;
+                (uid == reader && permissions == 0o400)
+                    || (uid == 0 && gid == 0 && matches!(permissions, 0o400 | 0o440))
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,7 +64,7 @@ enum Step {
 fn read_with(
     path: &Path,
     limit: usize,
-    owner: Option<u32>,
+    owner: Option<Owner>,
     private: bool,
     mut step: impl FnMut(Step),
 ) -> Result<Vec<u8>, Error> {
@@ -69,8 +96,10 @@ fn read_with(
             continue;
         }
         if !meta.is_file()
-            || owner.is_some_and(|uid| {
-                meta.uid() != uid || meta.nlink() != 1 || meta.mode() & 0o022 != 0
+            || owner.is_some_and(|owner| {
+                !owner.accepts(meta.uid(), meta.gid(), meta.mode())
+                    || meta.nlink() != 1
+                    || meta.mode() & 0o022 != 0
             })
             || (private && meta.mode() & 0o007 != 0)
         {
@@ -154,12 +183,56 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn systemd_credential_ownership_is_specific_to_read_only_credentials() {
+        let reader = 993;
+        let credential = Owner::Credential(reader);
+        assert!(credential.accepts(0, 0, 0o100440));
+        assert!(credential.accepts(reader, 991, 0o100400));
+        assert!(!Owner::Exact(reader).accepts(0, 0, 0o100440));
+        for (uid, gid, mode) in [
+            (0, 991, 0o440),
+            (994, 0, 0o400),
+            (reader, 991, 0o440),
+            (reader, 991, 0o600),
+            (0, 0, 0o640),
+            (0, 0, 0o444),
+            (0, 0, 0o450),
+        ] {
+            assert!(!credential.accepts(uid, gid, mode));
+        }
+    }
+
+    #[test]
+    fn credential_reads_require_a_single_private_file() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("policy-credential-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("credential");
+        let alias = dir.join("alias");
+        fs::write(&path, b"sample").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(credential(&path, 6).unwrap(), b"sample");
+        assert_eq!(credential(&path, 5), Err(Error::Capacity));
+        symlink(&path, &alias).unwrap();
+        assert_eq!(credential(&alias, 6), Err(Error::Unavailable));
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        assert_eq!(credential(&path, 6), Err(Error::Authority));
+        fs::remove_file(alias).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(credential(&path, 6), Err(Error::Authority));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn replaced_observations_reopen_the_path_with_all_checks_and_a_bound() {
         let dir = std::env::temp_dir().join(format!("policy-files-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("evidence");
         let temp = dir.join("next");
-        let uid = Some(rustix::process::geteuid().as_raw());
+        let expected = Some(rustix::process::geteuid().as_raw());
+        let uid = expected.map(Owner::Exact);
         let replace = || {
             fs::write(&temp, b"new").unwrap();
             fs::rename(&temp, &path).unwrap();
@@ -215,7 +288,7 @@ mod tests {
         );
         replace();
         fs::hard_link(&path, &temp).unwrap();
-        assert_eq!(read(&path, 3, uid, false), Err(Error::Authority));
+        assert_eq!(read(&path, 3, expected, false), Err(Error::Authority));
         fs::remove_file(&temp).unwrap();
 
         let mut attempts = 0;
