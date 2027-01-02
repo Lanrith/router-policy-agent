@@ -280,6 +280,8 @@ def boot(peers):
     wait_path(k.SOCK)
     time.sleep(0.8)
     active("helper", "reconcile", "collector", "reader", "facts")
+    if Path("/usr/lib/systemd/system/router-policy-clock.service").is_file():
+        active("clock")
     print("readiness", service.health().get("reason"), flush=True)
     require(not service.health()["clock_trusted"], "invalid initial clock accepted")
     probe(peers, 0, 4, 9000, False)

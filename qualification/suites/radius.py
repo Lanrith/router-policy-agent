@@ -712,6 +712,30 @@ def mappings(policy):
     print("T12 unavailable, mismatched and restored live VLANs passed", flush=True)
 
 
+def isolated_links():
+    """A RADIUS process without host interfaces must still see the signed VLANs."""
+    if not Path("/work/usr/lib/systemd/system/lanrith-radius-links.service").exists():
+        return
+    probe = """
+import json, os, pwd, socket, sys
+from pathlib import Path
+sys.path.insert(0, "/usr/lib/lanrith")
+from lanrith.runtime.radius import links
+policy = json.loads(Path("/usr/share/lanrith/radius.json").read_bytes())
+user = pwd.getpwnam("freerad")
+os.unshare(os.CLONE_NEWNET)
+os.setgroups([])
+os.setgid(user.pw_gid)
+os.setuid(user.pw_uid)
+if [name for _, name in socket.if_nameindex()] != ["lo"]:
+    raise RuntimeError("unexpected guest interface")
+for scope in policy["scopes"].values():
+    if not scope["networks"] or links.current(scope)["networks"] != scope["networks"]:
+        raise RuntimeError("host VLANs unavailable inside RADIUS namespace")
+"""
+    subprocess.run(["/usr/bin/python3", "-I", "-c", probe], check=True)
+
+
 def main():
     policy = prepare()
     link("add", "lan", "type", "dummy")
@@ -720,6 +744,7 @@ def main():
     vlan(22, 22)
     proof("port-a")
     with reply_observer(), daemon(PROXY):
+        isolated_links()
         with daemon(UPSTREAM):
             success = login(policy, 1, 5, "Accept", 22, duplicate=True)
             require(len(journal()) == 1, "duplicate admission")
