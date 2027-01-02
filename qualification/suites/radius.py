@@ -526,6 +526,61 @@ def invalid_response(policy):
 
 
 @contextmanager
+def link_observer():
+    """Activate the paired host link service in the disposable non-systemd guest."""
+    unit = Path("/work/usr/lib/systemd/system/lanrith-radius-links.service")
+    if not unit.exists():
+        # Earlier platforms performed these checks inside the RADIUS process.
+        yield
+        return
+    require(
+        f"ExecStart={MODULE} links" in unit.read_text().splitlines(), "link observer"
+    )
+    path = Path("/run/lanrith-radius-links.sock")
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        shutil.chown(path, "root", "freerad")
+        path.chmod(0o660)
+        listener.listen(64)
+        activate = """
+import os, sys
+fd = int(sys.argv[1])
+os.dup2(fd, 3)
+os.set_inheritable(3, True)
+if fd != 3:
+    os.close(fd)
+os.environ.update(LISTEN_PID=str(os.getpid()), LISTEN_FDS="1")
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+        process = subprocess.Popen(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                activate,
+                str(listener.fileno()),
+                MODULE,
+                "links",
+            ],
+            user=65534,
+            group=65534,
+            extra_groups=[],
+            pass_fds=(listener.fileno(),),
+        )
+        try:
+            with socket.socket(socket.AF_UNIX) as check:
+                check.settimeout(10)
+                check.connect(str(path))
+                require(bool(check.recv(1)), "link observer startup")
+            yield
+            require(process.poll() is None, "link observer exited")
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+            path.unlink()
+
+
+@contextmanager
 def reply_observer():
     # PID 1 in the test guest takes the place of socket activation.
     # Use the actual generated rules and exactly the service's read command.
@@ -541,7 +596,7 @@ def reply_observer():
         "unexpected observer",
     )
     path = Path("/run/lanrith-radius-replies.sock")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    with link_observer(), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(str(path))
         shutil.chown(path, "root", "freerad")
         path.chmod(0o660)
